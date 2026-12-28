@@ -110,6 +110,25 @@ def same_atoms(first, second):
     ]
 
 
+def parse_result_params(value):
+    """Return a saved ``(spacing, margin)`` result-parameter pair, or None."""
+    if isinstance(value, dict):
+        pair = (value.get("spacing"), value.get("margin"))
+    elif isinstance(value, (list, tuple)) and len(value) == 2:
+        pair = tuple(value)
+    else:
+        return None
+    if any(
+        not isinstance(v, (int, float))
+        or isinstance(v, bool)
+        or not math.isfinite(v)
+        for v in pair
+    ):
+        return None
+    clean = settings.sanitize({"spacing": pair[0], "margin": pair[1]})
+    return (clean["spacing"], clean["margin"])
+
+
 def same_geometry(first, second, tolerance=0.01):
     """Return whether two molecules have the same atoms in the same places (Angstrom)."""
     if not same_atoms(first, second) or not second.GetNumConformers():
@@ -762,6 +781,12 @@ class FukuiDialog(QDialog):
             QMessageBox.critical(self, PLUGIN_NAME, f"Could not write cube file: {exc}")
 
     def export_csv(self):
+        if self._worker is not None:
+            self.status.setText(
+                "Export blocked: a calculation is running. "
+                "Wait for it to finish to export."
+            )
+            return
         if self._export_blocked():
             self.status.setText(
                 "Export blocked: shown results are stale or belong to "
@@ -973,6 +998,15 @@ class FukuiDialog(QDialog):
             state["symbols"] = self._restored_symbols
             state["condensed"] = self._restored_condensed
             state["integrals"] = self._restored_integrals
+        if "condensed" in state and self._result_params is not None:
+            # The parameters the saved results were computed with, which
+            # may differ from the current settings when they are stale;
+            # saving only the settings would make them look fresh again
+            # after a restore.
+            state["result_params"] = {
+                "spacing": self._result_params[0],
+                "margin": self._result_params[1],
+            }
         return state
 
     def restore(self, paths, state):
@@ -1049,8 +1083,20 @@ class FukuiDialog(QDialog):
                 if self.wfns["wfn_n"] is not None
                 else None
             )
+            # Projects saved before result_params existed carry no key;
+            # their results are taken to match the saved settings.  A
+            # present but malformed value drops the table instead of
+            # silently treating possibly stale results as fresh.
+            if "result_params" in state:
+                result_params = parse_result_params(state["result_params"])
+            else:
+                result_params = (
+                    self.settings["spacing"],
+                    self.settings["margin"],
+                )
             if (
                 valid_condensed
+                and result_params is not None
                 and not load_failed
                 and loaded_symbols in (None, symbols)
             ):
@@ -1068,16 +1114,18 @@ class FukuiDialog(QDialog):
                             continue
                         if math.isfinite(number):
                             self._restored_integrals[k] = number
-                self._result_params = (
-                    self.settings["spacing"],
-                    self.settings["margin"],
-                )
+                self._result_params = result_params
                 self._populate_table(
                     self._restored_symbols,
                     self._restored_condensed,
                     self._restored_integrals,
                 )
-                if self._restored_integrals:
+                if self._results_stale():
+                    self.status.setText(
+                        "Restored results are stale: grid spacing/margin "
+                        "differ from the calculation. Recalculate to export."
+                    )
+                elif self._restored_integrals:
                     self._update_status_summary(self._restored_integrals)
 
         self._update_buttons()

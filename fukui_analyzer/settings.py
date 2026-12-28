@@ -74,7 +74,10 @@ def sanitize(data):
         ):
             low, high = LIMITS[key]
             clamped = min(max(value, low), high)
-            out[key] = type(default)(round(clamped, DECIMALS[key]))
+            # Rounding can push a limit back out of range (the isovalue
+            # lower limit 1e-5 rounds to 0.0 at 4 decimals), so clamp again.
+            rounded = round(clamped, DECIMALS[key])
+            out[key] = type(default)(min(max(rounded, low), high))
     return out
 
 
