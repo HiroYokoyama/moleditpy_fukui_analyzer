@@ -418,3 +418,42 @@ def test_csv_includes_integrals_and_grid_params():
     assert "# Grid spacing (bohr): 0.25" in text
     assert "# Grid margin (bohr): 4" in text
     assert "# Integral f_plus: 0.990000" in text
+
+
+def test_numerical_regression_full_grid():
+    """Pinned full-3D-grid integrals, extrema, and Becke-condensed Fukui indices."""
+    w_h2o = read_wfn(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    wp = _clone_with_occ(w_h2o, w_h2o.occupations.copy())
+    wp.occupations[3] += 1.0
+    wm = _clone_with_occ(w_h2o, w_h2o.occupations.copy())
+    wm.occupations[4] -= 1.0
+    fg = compute_grid(w_h2o, wp, wm, spacing=0.45, margin=1.5)
+    assert fg.shape == (8, 15, 11)
+    assert fg.integrals["f_plus"] == pytest.approx(0.94027760, rel=1e-6)
+    assert fg.integrals["f_minus"] == pytest.approx(0.90644553, rel=1e-6)
+    assert fg.integrals["f_zero"] == pytest.approx(0.92336156, rel=1e-6)
+    assert fg.integrals["dual"] == pytest.approx(0.03383207, rel=1e-6)
+    assert float(fg.fields["f_plus"].max()) == pytest.approx(0.34714130, rel=1e-6)
+    assert float(fg.fields["dual"].min()) == pytest.approx(-0.26094958, rel=1e-6)
+    assert np.allclose(
+        fg.condensed["f_plus"], [0.76696043, 0.08686428, 0.08645289], rtol=1e-6
+    )
+    assert np.allclose(
+        fg.condensed["f_minus"], [0.84707289, 0.02971608, 0.02965656], rtol=1e-6
+    )
+    assert np.allclose(
+        fg.condensed["dual"], [-0.08011246, 0.05714820, 0.05679633], rtol=1e-6
+    )
+
+    w_bz = read_wfn(os.path.join(FOLDER, "benzene.wfn"))
+    bp = _clone_with_occ(w_bz, w_bz.occupations.copy())
+    bp.occupations[19] += 1.0
+    bm = _clone_with_occ(w_bz, w_bz.occupations.copy())
+    bm.occupations[20] -= 1.0
+    bfg = compute_grid(w_bz, bp, bm, spacing=0.50, margin=1.5)
+    assert bfg.shape == (26, 24, 7)
+    assert bfg.integrals["f_plus"] == pytest.approx(0.75441832, rel=1e-6)
+    assert bfg.integrals["f_minus"] == pytest.approx(0.75408828, rel=1e-6)
+    assert bfg.integrals["dual"] == pytest.approx(0.00033004, abs=1e-6)
+    assert float(bfg.fields["f_plus"].max()) == pytest.approx(0.04712432, rel=1e-6)
+    assert float(bfg.fields["dual"].min()) == pytest.approx(-0.02295919, rel=1e-6)
