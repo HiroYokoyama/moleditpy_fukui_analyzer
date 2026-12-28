@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "Fukui Function Analyzer"
-PLUGIN_VERSION = "0.1.0"
+PLUGIN_VERSION = "0.1.1"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Fukui function (f+, f-, f0) and dual descriptor (Delta f) analysis from "
@@ -25,7 +25,20 @@ WINDOW_ID = "fukui_analyzer"
 _LOG = logging.getLogger(__name__)
 
 
-def _open_window(context):
+def _current_wfn_file(context):
+    """Return the host's current file path if it is an existing .wfn/.wfx file."""
+    get_file = getattr(context, "get_current_file", None)
+    path = get_file() if callable(get_file) else None
+    if (
+        isinstance(path, str)
+        and os.path.splitext(path)[1].lower() in (".wfn", ".wfx")
+        and os.path.isfile(path)
+    ):
+        return path
+    return None
+
+
+def _open_window(context, auto_load=False):
     """Show the window, reusing an open one."""
     from .gui import FukuiDialog, discard
 
@@ -43,6 +56,10 @@ def _open_window(context):
     window.show()
     window.raise_()
     window.activateWindow()
+    if auto_load and not window.paths.get("wfn_n"):
+        current = _current_wfn_file(context)
+        if current:
+            window.load_file("wfn_n", current)
     return window
 
 
@@ -104,5 +121,6 @@ def initialize(context):
     context.register_load_handler(load_state)
     context.register_document_reset_handler(handle_reset)
     context.add_menu_action(
-        "Extensions/Fukui Function Analyzer...", lambda: _open_window(context)
+        "Extensions/Fukui Function Analyzer...",
+        lambda: _open_window(context, auto_load=True),
     )
