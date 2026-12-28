@@ -249,3 +249,203 @@ def test_settings_roundtrip():
 
     assert settings.save_settings(clean)
     assert settings.load_settings() == clean
+
+    # Non-finite values fall back to defaults
+    nonfinite = settings.sanitize(
+        {
+            "spacing": float("nan"),
+            "margin": float("inf"),
+            "isovalue": float("-inf"),
+            "opacity": float("nan"),
+        }
+    )
+    assert nonfinite == settings.DEFAULTS
+
+
+def test_clear_and_reload_invalidate_stale_results(context, qapp, h2o_triplet_files):
+    p_n, p_plus, p_minus = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+    assert window.load_file("wfn_minus", p_minus)
+    window.spacing_spin.setValue(0.5)
+    window.margin_spin.setValue(2.5)
+    window.calculate_button.click()
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
+    assert window.grid is not None
+    assert window.export_cube_button.isEnabled()
+
+    # Clearing wfn_plus must invalidate stale grid, table, and 3D overlay
+    window.clear_file("wfn_plus")
+    assert window.grid is None
+    assert window.table.rowCount() == 0
+    assert not window.redraw_button.isEnabled()
+    assert not window.export_button.isEnabled()
+    assert not window.export_cube_button.isEnabled()
+    assert "fukui_pos" not in context.plotter.actors
+    assert "fukui_neg" not in context.plotter.actors
+
+    # Recalculating with only N and N-1 selects f_minus
+    window.calculate_button.click()
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
+    assert window.grid is not None
+    assert window.grid.available_quantities == ["f_minus"]
+    assert window.settings["quantity"] == "f_minus"
+
+    # Reloading wfn_plus invalidates stale single-sided grid
+    assert window.load_file("wfn_plus", p_plus)
+    assert window.grid is None
+    assert window.table.rowCount() == 0
+    window.close()
+
+
+def test_zero_actor_host_redraw_restores_overlay(context, qapp, h2o_triplet_files):
+    p_n, p_plus, p_minus = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+    assert window.load_file("wfn_minus", p_minus)
+
+    # Simulate a host with 0 non-overlay actors in plotter
+    context.plotter.actors.clear()
+    window.spacing_spin.setValue(0.45)
+    window.margin_spin.setValue(3.0)
+    window.calculate_button.click()
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
+    assert "fukui_pos" in context.plotter.actors
+    assert window._molecule_actors == {}
+
+    # Host wipes plotter actors (still 0 host actors) -> must be detected & redrawn
+    context.plotter.actors.clear()
+    assert window.host_has_redrawn()
+    window.follow_host()
+    assert "fukui_pos" in context.plotter.actors
+    window.close()
+
+
+def test_stale_worker_signals_ignored_after_stop(
+    context, qapp, h2o_triplet_files, monkeypatch
+):
+    shown = []
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: shown.append(a[-1]))
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+
+    stale_worker = MagicMock()
+    stale_worker.isInterruptionRequested.return_value = False
+    window._worker = None
+
+    window._on_succeeded(MagicMock(), worker=stale_worker)
+    window._on_failed("stale error", worker=stale_worker)
+    assert window.grid is None
+    assert shown == []
+    window.close()
+
+
+def test_restore_stops_worker_and_clears_stale_slots(context, qapp, h2o_triplet_files):
+    p_n, p_plus, p_minus = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+    assert window.load_file("wfn_minus", p_minus)
+
+    # Restore a project with only N and N+1 and malformed condensed data
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "settings": {"spacing": 0.4, "quantity": "f_plus"},
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1]},  # wrong length -> safely ignored
+        },
+    )
+    assert window.wfns["wfn_minus"] is None
+    assert window.paths["wfn_minus"] == ""
+    assert window.table.rowCount() == 0
+    window.close()
+
+
+def test_gui_disk_cache_hit_and_cube_export(
+    context, qapp, h2o_triplet_files, tmp_path, monkeypatch
+):
+    p_n, p_plus, p_minus = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+    assert window.load_file("wfn_minus", p_minus)
+    window.spacing_spin.setValue(0.5)
+    window.margin_spin.setValue(2.5)
+
+    # First run computes and saves to disk cache
+    window.calculate_button.click()
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
+    assert window.grid is not None
+    assert "(cached)" not in window.status.text()
+
+    # Second run hits disk cache synchronously without launching a worker
+    window.grid = None
+    window.calculate_button.click()
+    assert window._worker is None
+    assert window.grid is not None
+    assert "(cached)" in window.status.text()
+
+    # Export Cube button writes valid .cube file
+    cube_out = tmp_path / "exported_dual.cube"
+    monkeypatch.setattr(
+        gui.QFileDialog,
+        "getSaveFileName",
+        lambda *a, **kw: (str(cube_out), "Gaussian Cube Files (*.cube *.cub)"),
+    )
+    window.export_cube_button.click()
+    assert cube_out.is_file()
+    header = cube_out.read_text(encoding="utf-8").splitlines()[0]
+    assert "dual" in header
+    window.close()
+
+
+def test_build_molecule_isotopes_and_ghost_atoms():
+    from fukui_analyzer.wavefunction import Wavefunction
+
+    # D2O with a ghost atom
+    wfn = Wavefunction(
+        symbols=["O", "D", "T", "Bq"],
+        coords=[[0.0, 0.0, 0.0], [1.8, 0.0, 0.0], [-0.5, 1.7, 0.0], [3.0, 0.0, 0.0]],
+        charges=[8.0, 1.0, 1.0, 0.0],
+        centers=[0],
+        types=[1],
+        exponents=[1.0],
+        coefficients=[[1.0]],
+        occ=[2.0],
+    )
+    mol = gui.build_molecule(wfn)
+    assert [a.GetAtomicNum() for a in mol.GetAtoms()] == [8, 1, 1, 0]
+    assert [a.GetIsotope() for a in mol.GetAtoms()] == [0, 2, 3, 0]
+
+    # Single-atom molecule should not fail DetermineConnectivity
+    he = Wavefunction(
+        symbols=["He"],
+        coords=[[0.0, 0.0, 0.0]],
+        charges=[2.0],
+        centers=[0],
+        types=[1],
+        exponents=[1.0],
+        coefficients=[[1.0]],
+        occ=[2.0],
+    )
+    mol_he = gui.build_molecule(he)
+    assert mol_he.GetNumAtoms() == 1

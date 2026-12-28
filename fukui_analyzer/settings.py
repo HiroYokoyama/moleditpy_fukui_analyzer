@@ -63,10 +63,13 @@ def sanitize(data):
         elif isinstance(default, str):
             if isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value):
                 out[key] = value.lower()
-        elif isinstance(value, (int, float)) and not isinstance(value, bool):
-            if math.isfinite(value):
-                low, high = LIMITS[key]
-                out[key] = type(default)(min(max(value, low), high))
+        elif (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        ):
+            low, high = LIMITS[key]
+            out[key] = type(default)(min(max(value, low), high))
     return out
 
 

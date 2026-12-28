@@ -35,10 +35,14 @@ from .fukui import (
     CalculationCancelled,
     FukuiGrid,
     GeometryMismatchError,
+    cache_key,
     compute_grid,
     format_condensed_csv,
     isosurface_meshes,
+    load_cached_grid,
+    save_cached_grid,
     validate_wavefunctions,
+    write_cube,
 )
 from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 
@@ -186,6 +190,7 @@ class FukuiDialog(QDialog):
         self._restored_integrals: dict[str, float] | None = None
         self._restored_symbols: list[str] | None = None
         self._worker: FukuiWorker | None = None
+        self._pending_cache_key: str | None = None
         self._progress: QProgressDialog | None = None
         self._molecule = None
         self._molecule_actors = {}
@@ -340,6 +345,10 @@ class FukuiDialog(QDialog):
 
         bottom = QHBoxLayout()
         bottom.addStretch(1)
+        self.export_cube_button = QPushButton("Export Cube...")
+        self.export_cube_button.setEnabled(False)
+        self.export_cube_button.clicked.connect(self.export_cube)
+        bottom.addWidget(self.export_cube_button)
         self.export_button = QPushButton("Export CSV...")
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.export_csv)
@@ -381,6 +390,7 @@ class FukuiDialog(QDialog):
         qty = self.quantity_combo.currentData()
         if qty:
             self._store_setting("quantity", qty)
+            self._update_buttons()
             self.draw()
 
     def _on_display_changed(self, *_args):
@@ -510,6 +520,12 @@ class FukuiDialog(QDialog):
         self.redraw_button.setEnabled(self.grid is not None and not busy)
         has_table = self.grid is not None or self._restored_condensed is not None
         self.export_button.setEnabled(has_table and not busy)
+        can_export_cube = (
+            self.grid is not None
+            and not busy
+            and self.settings["quantity"] in self.grid.fields
+        )
+        self.export_cube_button.setEnabled(can_export_cube)
 
     # -- calculation ------------------------------------------------------
 
@@ -524,6 +540,25 @@ class FukuiDialog(QDialog):
             QMessageBox.critical(self, PLUGIN_NAME, str(exc))
             return
 
+        key = None
+        try:
+            key = cache_key(
+                self.paths,
+                self.settings["spacing"],
+                self.settings["margin"],
+                PLUGIN_VERSION,
+            )
+        except OSError:
+            key = None
+
+        if key is not None:
+            cached_grid = load_cached_grid(key)
+            if cached_grid is not None:
+                self._apply_grid(cached_grid, cached=True)
+                self._update_buttons()
+                return
+
+        self._pending_cache_key = key
         worker = FukuiWorker(
             self.wfns["wfn_n"],
             self.wfns["wfn_plus"],
@@ -568,11 +603,7 @@ class FukuiDialog(QDialog):
             self._progress.setLabelText(stage)
             self._progress.setValue(percent)
 
-    def _on_succeeded(self, grid: FukuiGrid, worker=None):
-        if worker is not None and (
-            worker is not self._worker or worker.isInterruptionRequested()
-        ):
-            return
+    def _apply_grid(self, grid: FukuiGrid, *, cached: bool = False):
         self.grid = grid
         self._restored_condensed = None
         self._restored_integrals = None
@@ -589,9 +620,19 @@ class FukuiDialog(QDialog):
                 self.quantity_combo.blockSignals(False)
 
         self._populate_table(grid.symbols, grid.condensed, grid.integrals)
-        self._update_status_summary(grid.integrals, grid.shape)
+        self._update_status_summary(grid.integrals, grid.shape, cached=cached)
         self.draw()
         self.context.mark_project_modified()
+
+    def _on_succeeded(self, grid: FukuiGrid, worker=None):
+        if worker is not None and (
+            worker is not self._worker or worker.isInterruptionRequested()
+        ):
+            return
+        key, self._pending_cache_key = self._pending_cache_key, None
+        if key is not None:
+            save_cached_grid(grid, key)
+        self._apply_grid(grid, cached=False)
 
     def _on_failed(self, message, worker=None):
         if worker is not None and (
@@ -652,7 +693,7 @@ class FukuiDialog(QDialog):
             item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.table.setItem(n_atoms, col_idx, item)
 
-    def _update_status_summary(self, integrals, shape=None):
+    def _update_status_summary(self, integrals, shape=None, *, cached: bool = False):
         parts = []
         if shape is not None:
             parts.append(f"Grid {shape[0]}×{shape[1]}×{shape[2]}")
@@ -660,7 +701,35 @@ class FukuiDialog(QDialog):
         for key in QUANTITY_ORDER:
             if key in integrals:
                 parts.append(f"{labels[key]} = {integrals[key]:.4f}")
-        self.status.setText(" | ".join(parts))
+        text = " | ".join(parts)
+        if cached and text:
+            text += " (cached)"
+        self.status.setText(text)
+
+    def export_cube(self):
+        if self.grid is None:
+            return
+        qty = self.settings["quantity"]
+        if qty not in self.grid.fields:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Gaussian Cube File",
+            os.path.join(self._last_dir, f"fukui_{qty}.cube"),
+            "Gaussian Cube Files (*.cube *.cub);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            write_cube(
+                path,
+                self.wfns["wfn_n"],
+                self.grid,
+                qty,
+                plugin_version=PLUGIN_VERSION,
+            )
+        except OSError as exc:
+            QMessageBox.critical(self, PLUGIN_NAME, f"Could not write cube file: {exc}")
 
     def export_csv(self):
         if self.grid is not None:
@@ -957,6 +1026,7 @@ class FukuiDialog(QDialog):
         super().reject()
 
     def _stop_worker(self):
+        self._pending_cache_key = None
         worker, self._worker = self._worker, None
         if worker is not None:
             for sig in (
