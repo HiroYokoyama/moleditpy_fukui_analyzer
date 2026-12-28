@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "Fukui Function Analyzer"
-PLUGIN_VERSION = "0.1.1"
+PLUGIN_VERSION = "0.1.2"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Fukui function (f+, f-, f0) and dual descriptor (Delta f) analysis from "
@@ -14,7 +14,7 @@ PLUGIN_DESCRIPTION = (
     "3D view, and computes Becke-condensed atomic Fukui indices."
 )
 PLUGIN_CATEGORY = "Analysis"
-PLUGIN_TAGS = ["Analysis", "DFT", "Reactivity"]
+PLUGIN_TAGS = ["Analysis", "DFT", "Wavefunction"]
 PLUGIN_DEPENDENCIES = []
 PLUGIN_OPTIONAL_DEPENDENCIES = []
 PLUGIN_SUPPORTED_MOLEDITPY_VERSION = ">=5.0.0, <6.0.0"
