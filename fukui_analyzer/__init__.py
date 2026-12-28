@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "Fukui Function Analyzer"
-PLUGIN_VERSION = "0.1.2"
+PLUGIN_VERSION = "0.1.3"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Fukui function (f+, f-, f0) and dual descriptor (Delta f) analysis from "
@@ -121,6 +121,6 @@ def initialize(context):
     context.register_load_handler(load_state)
     context.register_document_reset_handler(handle_reset)
     context.add_menu_action(
-        "Extensions/Fukui Function Analyzer...",
+        "Analysis/Wavefunction/Fukui Function Analyzer...",
         lambda: _open_window(context, auto_load=True),
     )

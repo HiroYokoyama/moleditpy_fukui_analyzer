@@ -142,13 +142,13 @@ def test_metadata_and_registration(context):
     assert plugin.PLUGIN_NAME == "Fukui Function Analyzer"
     assert plugin.PLUGIN_LICENSE == "LGPL-3.0-or-later"
     assert not hasattr(plugin, "run")
-    assert list(context.menus) == ["Extensions/Fukui Function Analyzer..."]
+    assert list(context.menus) == ["Analysis/Wavefunction/Fukui Function Analyzer..."]
     assert len(context.resets) == 1
 
 
 def test_full_gui_workflow_and_host_redraw(context, qapp, h2o_triplet_files):
     p_n, p_plus, p_minus = h2o_triplet_files
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.windowTitle() == f"Fukui Function Analyzer (v{plugin.PLUGIN_VERSION})"
     assert not window.calculate_button.isEnabled()
@@ -218,7 +218,7 @@ def test_full_gui_workflow_and_host_redraw(context, qapp, h2o_triplet_files):
 def test_geometry_mismatch_reported_in_gui(context, qapp, monkeypatch):
     shown = []
     monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: shown.append(a[-1]))
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
 
     assert window.load_file("wfn_n", os.path.join(FOLDER, "h2o_631gd.wfn"))
@@ -274,7 +274,7 @@ def test_settings_roundtrip():
 
 def test_clear_and_reload_invalidate_stale_results(context, qapp, h2o_triplet_files):
     p_n, p_plus, p_minus = h2o_triplet_files
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
 
     assert window.load_file("wfn_n", p_n)
@@ -315,7 +315,7 @@ def test_clear_and_reload_invalidate_stale_results(context, qapp, h2o_triplet_fi
 
 def test_zero_actor_host_redraw_restores_overlay(context, qapp, h2o_triplet_files):
     p_n, p_plus, p_minus = h2o_triplet_files
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
 
     assert window.load_file("wfn_n", p_n)
@@ -346,7 +346,7 @@ def test_stale_worker_signals_ignored_after_stop(
     shown = []
     monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: shown.append(a[-1]))
     p_n, p_plus, _ = h2o_triplet_files
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
 
     assert window.load_file("wfn_n", p_n)
@@ -365,7 +365,7 @@ def test_stale_worker_signals_ignored_after_stop(
 
 def test_restore_stops_worker_and_clears_stale_slots(context, qapp, h2o_triplet_files):
     p_n, p_plus, p_minus = h2o_triplet_files
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
 
     assert window.load_file("wfn_n", p_n)
@@ -391,7 +391,7 @@ def test_gui_recalculate_and_cube_export(
     context, qapp, h2o_triplet_files, tmp_path, monkeypatch
 ):
     p_n, p_plus, p_minus = h2o_triplet_files
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
 
     assert window.load_file("wfn_n", p_n)
@@ -462,7 +462,7 @@ def test_build_molecule_isotopes_and_ghost_atoms():
 
 def test_restore_condensed_symbol_mismatch_not_shown(context, qapp, h2o_triplet_files):
     p_n, p_plus, _ = h2o_triplet_files
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
 
     # Saved condensed table whose symbols do not match the loaded N
@@ -500,7 +500,7 @@ def test_host_other_molecule_keeps_table_but_blocks_export(
     from rdkit import Chem
 
     p_n, p_plus, _ = h2o_triplet_files
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     window.restore(
         {"wfn_n": p_n, "wfn_plus": p_plus},
@@ -528,7 +528,7 @@ def test_host_other_molecule_keeps_table_but_blocks_export(
 
 def test_spacing_change_blocks_export_until_reverted(context, qapp, h2o_triplet_files):
     p_n, p_plus, p_minus = h2o_triplet_files
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file("wfn_n", p_n)
     assert window.load_file("wfn_plus", p_plus)
@@ -557,7 +557,7 @@ def test_spacing_change_blocks_export_until_reverted(context, qapp, h2o_triplet_
 
 def test_restore_invalid_data_dropped_gracefully(context, qapp, h2o_triplet_files):
     p_n, p_plus, _ = h2o_triplet_files
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     # Bad integral value used to raise an uncaught ValueError.
     window.restore(
@@ -601,7 +601,7 @@ def test_stale_results_stay_stale_across_project_save_restore(
     context, qapp, h2o_triplet_files, tmp_path, monkeypatch
 ):
     p_n, p_plus, _ = h2o_triplet_files
-    context.menus["Extensions/Fukui Function Analyzer..."]()
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     window.restore(
         {"wfn_n": p_n, "wfn_plus": p_plus},
