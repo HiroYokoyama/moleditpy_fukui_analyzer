@@ -1,0 +1,251 @@
+"""GUI, 3D overlay, host-redraw tracking, and project roundtrip tests."""
+
+from __future__ import annotations
+
+import os
+import re
+from unittest.mock import MagicMock
+
+import pytest
+
+pytest.importorskip("PySide6")
+pytest.importorskip("rdkit")
+pv = pytest.importorskip("pyvista")
+
+import fukui_analyzer as plugin
+from fukui_analyzer import gui, settings
+
+FOLDER = os.path.join(os.path.dirname(__file__), "sample_outputs")
+
+
+class FakePlotter:
+    def __init__(self):
+        self.actors = {}
+        self.render_calls = 0
+
+    def add_mesh(self, mesh, name, **_kwargs):
+        assert mesh.n_points > 0
+        self.actors[name] = mesh
+        return MagicMock()
+
+    def remove_actor(self, name, render=True):
+        self.actors.pop(name, None)
+
+    def render(self):
+        self.render_calls += 1
+
+
+class FakeContext:
+    def __init__(self):
+        self.plotter = FakePlotter()
+        self._current_molecule = None
+        self.draw_calls = 0
+        self.windows, self.menus, self.resets = {}, {}, []
+        self.project, self.messages, self.modified = None, [], 0
+        self.save = None
+        self.load = None
+
+    @property
+    def current_molecule(self):
+        return self._current_molecule
+
+    @current_molecule.setter
+    def current_molecule(self, mol):
+        self._current_molecule = mol
+        if mol is not None:
+            self.draw_molecule_3d(mol)
+
+    def register_document_reset_handler(self, callback):
+        self.resets.append(callback)
+
+    def register_save_handler(self, callback):
+        self.save = callback
+
+    def register_load_handler(self, callback):
+        self.load = callback
+
+    def get_current_file(self):
+        return self.project
+
+    def show_status_message(self, message, timeout=3000):
+        self.messages.append(message)
+
+    def mark_project_modified(self):
+        self.modified += 1
+
+    def add_menu_action(self, path, callback):
+        self.menus[path] = callback
+
+    def get_window(self, key):
+        return self.windows.get(key)
+
+    def register_window(self, key, window):
+        self.windows[key] = window
+
+    def get_main_window(self):
+        return None
+
+    def draw_molecule_3d(self, mol):
+        self.draw_calls += 1
+        self.plotter.actors.clear()
+        self.plotter.actors["atoms"] = pv.Actor()
+
+    def enter_3d_viewer_mode(self):
+        pass
+
+    def reset_3d_camera(self):
+        pass
+
+
+def _write_modified_occ_wfn(src_path, dst_path, occ_replacements):
+    """Copy a .wfn file replacing OCC NO values for testing N/N+1/N-1."""
+    with open(src_path, encoding="utf-8") as handle:
+        lines = handle.readlines()
+    mo_idx = 0
+    out = []
+    for line in lines:
+        if line.lstrip().startswith("MO "):
+            if mo_idx in occ_replacements:
+                new_occ = f"{occ_replacements[mo_idx]:12.7f}"
+                line = re.sub(
+                    r"(OCC\s+NO\s*=\s*)(\S+)",
+                    rf"\g<1>{new_occ}",
+                    line,
+                )
+            mo_idx += 1
+        out.append(line)
+    with open(dst_path, "w", encoding="utf-8") as handle:
+        handle.writelines(out)
+    return str(dst_path)
+
+
+@pytest.fixture
+def context(qapp):
+    ctx = FakeContext()
+    plugin.initialize(ctx)
+    yield ctx
+    for reset in ctx.resets:
+        reset()
+
+
+@pytest.fixture
+def h2o_triplet_files(tmp_path):
+    src = os.path.join(FOLDER, "h2o_631gd.wfn")
+    p_plus = _write_modified_occ_wfn(src, tmp_path / "h2o_plus.wfn", {})
+    p_n = _write_modified_occ_wfn(src, tmp_path / "h2o_n.wfn", {4: 1.0})
+    p_minus = _write_modified_occ_wfn(src, tmp_path / "h2o_minus.wfn", {3: 1.0, 4: 1.0})
+    return p_n, p_plus, p_minus
+
+
+def test_metadata_and_registration(context):
+    assert re.fullmatch(r"\d+\.\d+\.\d+", plugin.PLUGIN_VERSION)
+    assert plugin.PLUGIN_NAME == "Fukui Function Analyzer"
+    assert plugin.PLUGIN_LICENSE == "LGPL-3.0-or-later"
+    assert not hasattr(plugin, "run")
+    assert list(context.menus) == ["Extensions/Fukui Function Analyzer..."]
+    assert len(context.resets) == 1
+
+
+def test_full_gui_workflow_and_host_redraw(context, qapp, h2o_triplet_files):
+    p_n, p_plus, p_minus = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.windowTitle() == f"Fukui Function Analyzer (v{plugin.PLUGIN_VERSION})"
+    assert not window.calculate_button.isEnabled()
+
+    assert window.load_file("wfn_n", p_n)
+    assert context.current_molecule.GetNumAtoms() == 3
+    assert not window.calculate_button.isEnabled()
+
+    assert window.load_file("wfn_plus", p_plus)
+    assert window.calculate_button.isEnabled()
+    assert window.load_file("wfn_minus", p_minus)
+
+    # Use coarse spacing for fast GUI test
+    window.spacing_spin.setValue(0.35)
+    window.margin_spin.setValue(3.5)
+    window.calculate_button.click()
+    assert window._worker is not None
+    assert window._worker.wait(60000)
+    qapp.processEvents()
+
+    assert window.grid is not None
+    assert window.table.rowCount() == 4  # O, H, H + Sum row
+    assert window.table.item(3, 0).text() == "Sum"
+    assert "fukui_pos" in context.plotter.actors
+    assert "fukui_neg" in context.plotter.actors
+
+    # Switch quantity to f+ (positive only for this synthetic triplet)
+    idx_fp = window.quantity_combo.findData("f_plus")
+    window.quantity_combo.setCurrentIndex(idx_fp)
+    assert "fukui_pos" in context.plotter.actors
+    assert "fukui_neg" not in context.plotter.actors
+
+    # Switch back to dual descriptor
+    idx_dual = window.quantity_combo.findData("dual")
+    window.quantity_combo.setCurrentIndex(idx_dual)
+    assert "fukui_pos" in context.plotter.actors
+    assert "fukui_neg" in context.plotter.actors
+
+    # Host redraws molecule (clears all plugin actors); follow_host restores overlay
+    context.draw_molecule_3d(context.current_molecule)
+    assert "fukui_pos" not in context.plotter.actors
+    window.follow_host()
+    assert "fukui_pos" in context.plotter.actors
+    assert "fukui_neg" in context.plotter.actors
+
+    # Project save & restore roundtrip
+    saved = context.save()
+    assert saved["wfn_n"] == p_n
+    assert saved["wfn_plus"] == p_plus
+    assert saved["wfn_minus"] == p_minus
+    assert "condensed" in saved and "dual" in saved["condensed"]
+
+    window.close()
+    assert "fukui_pos" not in context.plotter.actors
+    assert "fukui_neg" not in context.plotter.actors
+
+    # Reopen via load handler
+    context.load(saved)
+    qapp.processEvents()
+    reopened = context.windows[plugin.WINDOW_ID]
+    assert reopened.table.rowCount() == 4
+    assert reopened.paths["wfn_n"] == p_n
+    assert reopened.export_button.isEnabled()
+    reopened.close()
+
+
+def test_geometry_mismatch_reported_in_gui(context, qapp, monkeypatch):
+    shown = []
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: shown.append(a[-1]))
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    assert window.load_file("wfn_n", os.path.join(FOLDER, "h2o_631gd.wfn"))
+    assert not window.load_file("wfn_plus", os.path.join(FOLDER, "benzene.wfn"))
+    assert shown and "atoms" in shown[0]
+    window.close()
+
+
+def test_settings_roundtrip():
+    clean = settings.sanitize(
+        {
+            "spacing": 0.001,  # clamped to 0.05
+            "margin": 99.0,  # clamped to 12.0
+            "quantity": "f_minus",
+            "color_positive": "#ABCDEF",
+            "color_negative": "not-a-color",
+            "opacity": 0.5,
+            "smooth": False,
+        }
+    )
+    assert clean["spacing"] == 0.05
+    assert clean["margin"] == 12.0
+    assert clean["quantity"] == "f_minus"
+    assert clean["color_positive"] == "#abcdef"
+    assert clean["color_negative"] == settings.DEFAULTS["color_negative"]
+    assert clean["opacity"] == 0.5
+    assert clean["smooth"] is False
+
+    assert settings.save_settings(clean)
+    assert settings.load_settings() == clean

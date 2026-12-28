@@ -1,0 +1,19 @@
+{
+  "source": "fukui_analyzer/__init__.py",
+  "title": "Fukui Function Analyzer",
+  "package": "fukui_analyzer",
+  "archive": "fukui_analyzer_{version}.zip",
+  "assets": [
+    "fukui_analyzer_{version}.zip"
+  ],
+  "include": [
+    "README.md",
+    "LICENSE",
+    "COPYING",
+    "LICENSING.md"
+  ],
+  "exclude": [
+    "*/__pycache__/*",
+    "*/.git/*"
+  ]
+}
