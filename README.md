@@ -2,6 +2,9 @@
 
 [![MoleditPy](https://img.shields.io/badge/MoleditPy->=5.0.0-3577F7)](https://github.com/HiroYokoyama/python_molecular_editor)
 [![CI](https://github.com/HiroYokoyama/moleditpy_fukui_analyzer/actions/workflows/test.yml/badge.svg)](https://github.com/HiroYokoyama/moleditpy_fukui_analyzer/actions/workflows/test.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/HiroYokoyama/moleditpy_fukui_analyzer)](https://github.com/HiroYokoyama/moleditpy_fukui_analyzer/releases)
+[![GitHub Downloads](https://img.shields.io/github/downloads/HiroYokoyama/moleditpy_fukui_analyzer/total)](https://github.com/HiroYokoyama/moleditpy_fukui_analyzer/releases)
+[![Python](https://img.shields.io/badge/python->=3.9-blue)](https://www.python.org/)
 ![License](https://img.shields.io/badge/license-LGPL--3.0--or--later-blue)
 
 A [MoleditPy](https://github.com/HiroYokoyama/python_molecular_editor) plugin for real-space
@@ -53,3 +56,7 @@ python run_tests.py
 ## License
 
 LGPL-3.0-or-later. See [LICENSE](LICENSE), [COPYING](COPYING), and [LICENSING.md](LICENSING.md).
+
+## Verification
+
+See [tests/README.md](tests/README.md) for test data and independent numerical verification against Multiwfn.
