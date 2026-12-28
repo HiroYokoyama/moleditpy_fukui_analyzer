@@ -30,7 +30,12 @@ def _open_window(context):
     from .gui import FukuiDialog, discard
 
     window = context.get_window(WINDOW_ID)
-    if window is None or not window.isVisible():
+    try:
+        visible = window is not None and window.isVisible()
+    except RuntimeError:
+        window = None
+        visible = False
+    if not visible:
         old, window = window, FukuiDialog(context, context.get_main_window())
         context.register_window(WINDOW_ID, window)
         if old is not None:

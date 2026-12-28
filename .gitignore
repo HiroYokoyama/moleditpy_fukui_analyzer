@@ -5,4 +5,4 @@ __pycache__/
 dist/
 build/
 *.egg-info/
-qtaim_analyzer/settings.json
+fukui_analyzer/settings.json
