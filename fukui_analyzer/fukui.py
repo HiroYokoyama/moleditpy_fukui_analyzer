@@ -135,7 +135,12 @@ def validate_wavefunctions(
             )
         expected = 1.0 if label == "N+1" else -1.0
         electron_diff = other.all_electrons - wfn_n.all_electrons
-        if abs(electron_diff - expected) > 0.25:
+        # Occupations sum to the exact electron count even under Fermi
+        # smearing, and EDF core densities integrate to the core count
+        # (checked to ~1e-10 on Gaussian ECP .wfx files), so 0.1 electron
+        # of slack is ample for file rounding while still catching a
+        # wrong charge state.
+        if abs(electron_diff - expected) > 0.1:
             raise ValueError(
                 f"{label} wavefunction has {electron_diff:+.2f} electrons "
                 f"relative to N, expected {expected:+.0f}."

@@ -448,3 +448,65 @@ def test_build_molecule_isotopes_and_ghost_atoms():
     )
     mol_he = gui.build_molecule(he)
     assert mol_he.GetNumAtoms() == 1
+
+
+def test_restore_condensed_symbol_mismatch_not_shown(context, qapp, h2o_triplet_files):
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    # Saved condensed table whose symbols do not match the loaded N
+    # wavefunction must not be restored or exportable.
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "symbols": ["C", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": 1.0},
+        },
+    )
+    assert window._restored_condensed is None
+    assert window.table.rowCount() == 0
+    assert not window.export_button.isEnabled()
+
+    # Matching symbols restore as before.
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": 1.0},
+        },
+    )
+    assert window._restored_condensed == {"f_plus": [0.8, 0.1, 0.1]}
+    assert window.table.rowCount() == 4
+    assert window.export_button.isEnabled()
+    window.close()
+
+
+def test_host_other_molecule_clears_restored_table(context, qapp, h2o_triplet_files):
+    from rdkit import Chem
+
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": 1.0},
+        },
+    )
+    assert window.table.rowCount() == 4
+    assert window.export_button.isEnabled()
+
+    # Host loads a different molecule: the restored table belongs to the
+    # old molecule and must be cleared, not left exportable.
+    context.current_molecule = Chem.MolFromSmiles("CC")
+    window.follow_host()
+    assert window._restored_condensed is None
+    assert window._restored_symbols is None
+    assert window.table.rowCount() == 0
+    assert not window.export_button.isEnabled()
+    window.close()

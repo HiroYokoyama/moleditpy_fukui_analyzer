@@ -342,3 +342,17 @@ def test_electron_count_and_charge_validation():
     wrong_charge.charges[0] = 7.0
     with pytest.raises(GeometryMismatchError, match="nuclear charges"):
         validate_wavefunctions(wfn_n, wrong_charge, None)
+
+    # Boundary of the 0.1-electron tolerance: rounding-level deviations
+    # pass, a clearly wrong electron count does not.
+    near = copy.deepcopy(wfn_plus)
+    near.occupations[0] += 0.09
+    validate_wavefunctions(wfn_n, near, None)
+    far = copy.deepcopy(wfn_plus)
+    far.occupations[0] += 0.11
+    with pytest.raises(ValueError, match="electrons relative to N"):
+        validate_wavefunctions(wfn_n, far, None)
+    far_minus = copy.deepcopy(wfn_minus)
+    far_minus.occupations[0] -= 0.11
+    with pytest.raises(ValueError, match="electrons relative to N"):
+        validate_wavefunctions(wfn_n, None, far_minus)
