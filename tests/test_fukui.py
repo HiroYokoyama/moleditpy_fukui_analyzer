@@ -13,12 +13,10 @@ from fukui_analyzer.fukui import (
     GeometryMismatchError,
     becke_weights,
     build_grid_axes,
-    cache_key,
     compute_grid,
     format_condensed_csv,
+    MAX_GRID_POINTS,
     isosurface_meshes,
-    load_cached_grid,
-    save_cached_grid,
     validate_wavefunctions,
     write_cube,
 )
@@ -105,12 +103,18 @@ def test_geometry_validation():
     with pytest.raises(ValueError, match="At least one"):
         validate_wavefunctions(wfn_n, None, None)
 
-    # Small perturbation within tolerance (0.01 bohr < 0.02 bohr) is accepted
+    # Small perturbation within tolerance (0.004 bohr < 0.005 bohr) is accepted
     slightly_shifted = copy.deepcopy(wfn_plus)
-    slightly_shifted.coords[0, 0] += 0.01
+    slightly_shifted.coords[0, 0] += 0.004
     validate_wavefunctions(wfn_n, slightly_shifted, None)
 
-    # Perturbation beyond tolerance (0.05 bohr > 0.02 bohr) is rejected
+    # 0.01 bohr already puts a -0.21 artifact minimum into f+; rejected
+    artifact = copy.deepcopy(wfn_plus)
+    artifact.coords[0, 0] += 0.01
+    with pytest.raises(GeometryMismatchError, match="geometry differs"):
+        validate_wavefunctions(wfn_n, artifact, None)
+
+    # Perturbation beyond tolerance is rejected
     shifted = copy.deepcopy(wfn_plus)
     shifted.coords[0, 0] += 0.05
     with pytest.raises(GeometryMismatchError, match="geometry differs"):
@@ -287,77 +291,15 @@ def test_csv_sum_row_without_integrals_and_windows_paths():
     assert lines[-1] == ",Sum,1.000000"
 
 
-def test_disk_cache_roundtrip_and_invalidation(tmp_path):
-    wfn_n, wfn_plus, wfn_minus = _synthetic_h2o_triplet()
-    grid = compute_grid(wfn_n, wfn_plus, wfn_minus, spacing=0.5, margin=2.5)
-
-    p_n = tmp_path / "n.wfn"
-    p_plus = tmp_path / "plus.wfn"
-    p_minus = tmp_path / "minus.wfn"
-    p_n.write_text("neutral-v1", encoding="utf-8")
-    p_plus.write_text("anion-v1", encoding="utf-8")
-    p_minus.write_text("cation-v1", encoding="utf-8")
-    paths = {"wfn_n": str(p_n), "wfn_plus": str(p_plus), "wfn_minus": str(p_minus)}
-
-    k1 = cache_key(paths, spacing=0.5, margin=2.5, plugin_version="0.0.3")
-    k_same = cache_key(paths, spacing=0.5, margin=2.5, plugin_version="0.0.3")
-    assert k1 == k_same
-
-    # Invalidation on spacing, margin, version, slot swap, and file content change
-    assert cache_key(paths, spacing=0.25, margin=2.5, plugin_version="0.0.3") != k1
-    assert cache_key(paths, spacing=0.5, margin=4.0, plugin_version="0.0.3") != k1
-    assert cache_key(paths, spacing=0.5, margin=2.5, plugin_version="0.0.4") != k1
-    assert cache_key(
-        {"wfn_n": str(p_n), "wfn_plus": str(p_plus), "wfn_minus": ""},
-        spacing=0.5,
-        margin=2.5,
-        plugin_version="0.0.3",
-    ) != cache_key(
-        {"wfn_n": str(p_n), "wfn_plus": "", "wfn_minus": str(p_plus)},
-        spacing=0.5,
-        margin=2.5,
-        plugin_version="0.0.3",
-    )
-
-    cache_dir = str(tmp_path / "cache")
-    assert load_cached_grid(k1, cache_dir=cache_dir) is None
-    saved_path = save_cached_grid(grid, k1, cache_dir=cache_dir)
-    assert saved_path is not None and os.path.isfile(saved_path)
-
-    loaded = load_cached_grid(k1, cache_dir=cache_dir)
-    assert loaded is not None
-    assert loaded.symbols == grid.symbols
-    assert loaded.shape == grid.shape
-    assert loaded.available_quantities == grid.available_quantities
-    assert np.allclose(loaded.coords, grid.coords)
-    assert np.allclose(loaded.origin, grid.origin)
-    assert np.allclose(loaded.spacing, grid.spacing)
-    for q in grid.available_quantities:
-        assert np.allclose(loaded.fields[q], grid.fields[q])
-        assert np.allclose(loaded.condensed[q], grid.condensed[q])
-        assert loaded.integrals[q] == pytest.approx(grid.integrals[q])
-
-    # Content change invalidates cache key
-    p_plus.write_text("anion-v2", encoding="utf-8")
-    k_changed = cache_key(paths, spacing=0.5, margin=2.5, plugin_version="0.0.3")
-    assert k_changed != k1
-    assert load_cached_grid(k_changed, cache_dir=cache_dir) is None
-
-    # Corrupted cache file returns None cleanly
-    corrupt_path = tmp_path / "cache" / f"{k_changed}.npz"
-    corrupt_path.write_bytes(b"not a valid npz archive")
-    assert load_cached_grid(k_changed, cache_dir=cache_dir) is None
-
-
 def test_write_cube_format_and_values(tmp_path):
     wfn_n, wfn_plus, wfn_minus = _synthetic_h2o_triplet()
     grid = compute_grid(wfn_n, wfn_plus, wfn_minus, spacing=0.6, margin=2.0)
 
     cube_path = tmp_path / "h2o_dual.cube"
-    write_cube(cube_path, wfn_n, grid, "dual", plugin_version="0.0.3")
+    write_cube(cube_path, wfn_n, grid, "dual", plugin_version="0.0.4")
 
     lines = cube_path.read_text(encoding="utf-8").splitlines()
-    assert "Fukui Function Analyzer v0.0.3 - dual" in lines[0]
+    assert "Fukui Function Analyzer v0.0.4 - dual" in lines[0]
 
     # Line 3: n_atoms and origin (Bohr)
     parts = lines[2].split()
@@ -394,3 +336,72 @@ def test_write_cube_format_and_values(tmp_path):
 
     with pytest.raises(KeyError):
         write_cube(tmp_path / "missing.cube", wfn_n, grid, "nonexistent")
+
+
+def test_electron_count_and_charge_validation():
+    wfn_n, wfn_plus, wfn_minus = _synthetic_h2o_triplet()
+    # Swapped anion/cation files must not silently give integrals near -1.
+    with pytest.raises(ValueError, match="electrons relative to N"):
+        validate_wavefunctions(wfn_n, wfn_minus, wfn_plus)
+    with pytest.raises(ValueError, match="electrons relative to N"):
+        validate_wavefunctions(wfn_n, wfn_n, None)
+    wrong_charge = copy.deepcopy(wfn_plus)
+    wrong_charge.charges[0] = 7.0
+    with pytest.raises(GeometryMismatchError, match="nuclear charges"):
+        validate_wavefunctions(wfn_n, wrong_charge, None)
+
+    # Boundary of the 0.1-electron tolerance: rounding-level deviations
+    # pass, a clearly wrong electron count does not.
+    near = copy.deepcopy(wfn_plus)
+    near.occupations[0] += 0.09
+    validate_wavefunctions(wfn_n, near, None)
+    far = copy.deepcopy(wfn_plus)
+    far.occupations[0] += 0.11
+    with pytest.raises(ValueError, match="electrons relative to N"):
+        validate_wavefunctions(wfn_n, far, None)
+    far_minus = copy.deepcopy(wfn_minus)
+    far_minus.occupations[0] -= 0.11
+    with pytest.raises(ValueError, match="electrons relative to N"):
+        validate_wavefunctions(wfn_n, None, far_minus)
+
+
+def test_grid_cap_rejects_before_allocation():
+    benzene = read_wfn(os.path.join(FOLDER, "benzene.wfn"))
+    plus = _clone_with_occ(benzene, benzene.occupations.copy())
+    plus.occupations[0] += 1.0
+    # GUI extremes: 207M points / ~10.8 GiB retained without the cap.
+    with pytest.raises(ValueError, match="points.*limit"):
+        compute_grid(benzene, plus, spacing=0.05, margin=12.0)
+    assert MAX_GRID_POINTS == 16_000_000
+
+
+def test_wavefunction_validation_outside_canonical():
+    wfn_n, wfn_plus, _ = _synthetic_h2o_triplet()
+    cases = []
+    bad = copy.deepcopy(wfn_plus); bad.coords[0, 0] = float("nan"); cases.append(bad)
+    bad = copy.deepcopy(wfn_plus); bad.occupations[0] = float("nan"); cases.append(bad)
+    bad = copy.deepcopy(wfn_plus); bad.coefficients[0, 0] = float("inf"); cases.append(bad)
+    bad = copy.deepcopy(wfn_plus); bad.exponents[0] = -1.0; cases.append(bad)
+    bad = copy.deepcopy(wfn_plus); bad.occupations[0] = -0.5; cases.append(bad)
+    # Negative EDF core exponent: all_electrons becomes NaN, which used
+    # to disable the electron-count check entirely.
+    bad = copy.deepcopy(wfn_plus)
+    bad.core_centers = np.array([0]); bad.core_exponents = np.array([-5.0])
+    bad.core_coefficients = np.array([1.0]); cases.append(bad)
+    for bad_wfn in cases:
+        with pytest.raises(ValueError):
+            validate_wavefunctions(wfn_n, bad_wfn, None)
+    # Valid EDF core passes.
+    good = copy.deepcopy(wfn_plus)
+    good.core_centers = np.array([0]); good.core_exponents = np.array([5.0])
+    good.core_coefficients = np.array([0.0])
+    validate_wavefunctions(wfn_n, good, None)
+
+
+def test_csv_includes_integrals_and_grid_params():
+    text = format_condensed_csv(
+        ["O"], {"f_plus": [1.0]}, {"f_plus": 0.99}, spacing=0.25, margin=4.0
+    )
+    assert "# Grid spacing (bohr): 0.25" in text
+    assert "# Grid margin (bohr): 4" in text
+    assert "# Integral f_plus: 0.990000" in text

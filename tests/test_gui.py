@@ -247,6 +247,16 @@ def test_settings_roundtrip():
     assert clean["opacity"] == 0.5
     assert clean["smooth"] is False
 
+    # Stored values match spin-box display precision.
+    precise = settings.sanitize({"spacing": 0.051, "margin": 4.04})
+    assert precise["spacing"] == 0.05
+    assert precise["margin"] == 4.0
+
+    # The isovalue lower limit is finer than the spin-box decimals;
+    # rounding must not turn it into 0.0.
+    assert settings.sanitize({"isovalue": 1e-5})["isovalue"] == 1e-5
+    assert settings.sanitize({"isovalue": 0.0})["isovalue"] == 1e-5
+
     assert settings.save_settings(clean)
     assert settings.load_settings() == clean
 
@@ -377,7 +387,7 @@ def test_restore_stops_worker_and_clears_stale_slots(context, qapp, h2o_triplet_
     window.close()
 
 
-def test_gui_disk_cache_hit_and_cube_export(
+def test_gui_recalculate_and_cube_export(
     context, qapp, h2o_triplet_files, tmp_path, monkeypatch
 ):
     p_n, p_plus, p_minus = h2o_triplet_files
@@ -390,19 +400,18 @@ def test_gui_disk_cache_hit_and_cube_export(
     window.spacing_spin.setValue(0.5)
     window.margin_spin.setValue(2.5)
 
-    # First run computes and saves to disk cache
+    # First run computes
     window.calculate_button.click()
     assert window._worker is not None and window._worker.wait(60000)
     qapp.processEvents()
     assert window.grid is not None
-    assert "(cached)" not in window.status.text()
 
-    # Second run hits disk cache synchronously without launching a worker
+    # No disk cache: a second run recomputes in a worker
     window.grid = None
     window.calculate_button.click()
-    assert window._worker is None
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
     assert window.grid is not None
-    assert "(cached)" in window.status.text()
 
     # Export Cube button writes valid .cube file
     cube_out = tmp_path / "exported_dual.cube"
@@ -449,3 +458,204 @@ def test_build_molecule_isotopes_and_ghost_atoms():
     )
     mol_he = gui.build_molecule(he)
     assert mol_he.GetNumAtoms() == 1
+
+
+def test_restore_condensed_symbol_mismatch_not_shown(context, qapp, h2o_triplet_files):
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    # Saved condensed table whose symbols do not match the loaded N
+    # wavefunction must not be restored or exportable.
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "symbols": ["C", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": 1.0},
+        },
+    )
+    assert window._restored_condensed is None
+    assert window.table.rowCount() == 0
+    assert not window.export_button.isEnabled()
+
+    # Matching symbols restore as before.
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": 1.0},
+        },
+    )
+    assert window._restored_condensed == {"f_plus": [0.8, 0.1, 0.1]}
+    assert window.table.rowCount() == 4
+    assert window.export_button.isEnabled()
+    window.close()
+
+
+def test_host_other_molecule_keeps_table_but_blocks_export(
+    context, qapp, h2o_triplet_files
+):
+    from rdkit import Chem
+
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": 1.0},
+        },
+    )
+    assert window.table.rowCount() == 4
+    assert window.export_button.isEnabled()
+
+    # Host loads a different molecule: the restored table may be the
+    # only copy, so it is kept (and still saved to the project) but
+    # export is blocked while another molecule is shown.
+    context.current_molecule = Chem.MolFromSmiles("CC")
+    window.follow_host()
+    assert window._restored_condensed == {"f_plus": [0.8, 0.1, 0.1]}
+    assert window.table.rowCount() == 4
+    assert not window.export_button.isEnabled()
+    assert "another molecule" in window.status.text()
+    assert window.state_for_project()["condensed"] == {"f_plus": [0.8, 0.1, 0.1]}
+    window.close()
+
+
+def test_spacing_change_blocks_export_until_reverted(
+    context, qapp, h2o_triplet_files
+):
+    p_n, p_plus, p_minus = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+    assert window.load_file("wfn_minus", p_minus)
+    window.spacing_spin.setValue(0.5)
+    window.margin_spin.setValue(2.5)
+    window.calculate_button.click()
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
+    assert window.export_button.isEnabled()
+    assert window.export_cube_button.isEnabled()
+
+    window.spacing_spin.setValue(0.25)
+    assert not window.export_button.isEnabled()
+    assert not window.export_cube_button.isEnabled()
+    assert "stale" in window.status.text()
+    window.export_csv()  # direct call also refused
+    assert "blocked" in window.status.text()
+
+    window.spacing_spin.setValue(0.5)
+    assert window.export_button.isEnabled()
+    window.margin_spin.setValue(3.0)
+    assert not window.export_button.isEnabled()
+    window.close()
+
+
+def test_restore_invalid_data_dropped_gracefully(context, qapp, h2o_triplet_files):
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    # Bad integral value used to raise an uncaught ValueError.
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": "bad"},
+        },
+    )
+    assert window._restored_condensed == {"f_plus": [0.8, 0.1, 0.1]}
+    assert window._restored_integrals == {}
+    # NaN condensed values are dropped, not displayed/exported.
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [float("nan"), 0.1, 0.1]},
+            "integrals": {"f_plus": float("inf")},
+        },
+    )
+    assert window._restored_condensed is None
+    assert window.table.rowCount() == 0
+    assert not window.export_button.isEnabled()
+    # A wavefunction file that fails to load must not leave an
+    # exportable restored table behind.
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": "/nonexistent/h2o_plus.wfn"},
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": 1.0},
+        },
+    )
+    assert window._restored_condensed is None
+    assert not window.export_button.isEnabled()
+    window.close()
+
+
+def test_stale_results_stay_stale_across_project_save_restore(
+    context, qapp, h2o_triplet_files, tmp_path, monkeypatch
+):
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "settings": {"spacing": 0.5, "margin": 2.5},
+            "result_params": {"spacing": 0.5, "margin": 2.5},
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": 1.0},
+        },
+    )
+    assert window.export_button.isEnabled()
+
+    # Make the shown results stale, then save: the state must carry the
+    # parameters the results were computed with, not just the settings.
+    window.spacing_spin.setValue(0.25)
+    assert not window.export_button.isEnabled()
+    saved = window.state_for_project()
+    assert saved["settings"]["spacing"] == 0.25
+    assert saved["result_params"] == {"spacing": 0.5, "margin": 2.5}
+
+    # Restoring that state must not make the stale table fresh again.
+    window.restore(
+        {"wfn_n": saved["wfn_n"], "wfn_plus": saved["wfn_plus"]}, saved
+    )
+    assert window._result_params == (0.5, 2.5)
+    assert window._results_stale()
+    assert not window.export_button.isEnabled()
+    assert "stale" in window.status.text()
+    window.export_csv()  # direct call also refused
+    assert "blocked" in window.status.text()
+
+    # Reverting to the calculation parameters re-enables export, and
+    # the CSV header records those parameters.
+    window.spacing_spin.setValue(0.5)
+    assert window.export_button.isEnabled()
+    csv_out = tmp_path / "fukui_condensed.csv"
+    monkeypatch.setattr(
+        gui.QFileDialog,
+        "getSaveFileName",
+        lambda *a, **kw: (str(csv_out), "CSV Files (*.csv)"),
+    )
+    window.export_csv()
+    header = csv_out.read_text(encoding="utf-8")
+    assert "# Grid spacing (bohr): 0.5" in header
+    assert "# Grid margin (bohr): 2.5" in header
+
+    # A direct export call while a calculation runs is refused too.
+    csv_out.unlink()
+    window._worker = MagicMock()
+    window.export_csv()
+    assert "calculation is running" in window.status.text()
+    assert not csv_out.exists()
+    window._worker = None
+    window.close()

@@ -7,9 +7,7 @@ All numerical grids and integrals are in atomic units (bohr, electrons / bohr^3)
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
-import json
 import logging
 import math
 import ntpath
@@ -23,10 +21,6 @@ from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, Wavefunction
 
 _LOG = logging.getLogger(__name__)
 
-#: Default on-disk cache directory for computed FukuiGrid results.
-CACHE_DIR = os.path.join(
-    os.path.expanduser("~"), ".moleditpy", "fukui_analyzer", "cache"
-)
 
 _SYMBOL_TO_ATOMIC_NUMBER = {sym: idx for idx, sym in enumerate(_ELEMENTS) if sym} | {
     "D": 1,
@@ -34,7 +28,20 @@ _SYMBOL_TO_ATOMIC_NUMBER = {sym: idx for idx, sym in enumerate(_ELEMENTS) if sym
 }
 
 #: Maximum allowed coordinate difference between N, N+1, and N-1 wavefunctions (bohr).
-GEOMETRY_TOLERANCE = 0.02
+#: The three states must share one geometry, so files from one calculation
+#: agree to print precision. 0.02 bohr was far too loose: shifting N+1 by
+#: that much puts a spurious -0.84 minimum into f+ (density-difference
+#: artifact), and even 0.01 bohr gives -0.21. 0.005 bohr still leaves ample
+#: room for coordinate rounding in .wfn/.wfx files.
+GEOMETRY_TOLERANCE = 0.005
+
+#: Upper bound on grid points, rejected before any allocation. The worst
+#: case (N, N+1 and N-1 all given) holds three density grids plus four
+#: Fukui fields = seven float64 arrays = 56 bytes/point, so 16M points
+#: peak at ~900 MB before isosurface copies. Without a cap, the GUI's
+#: finest spacing (0.05) and largest margin (12.0) on benzene ask for
+#: 207M points (~10.8 GiB retained).
+MAX_GRID_POINTS = 16_000_000
 
 #: Bragg-Slater covalent radii (Angstrom) used for Becke heteroatomic partitioning.
 #: Converted to bohr on use; fallback 1.0 Angstrom for unlisted elements.
@@ -108,6 +115,40 @@ class FukuiGrid:
         }
 
 
+def validate_wavefunction(wfn: Wavefunction, label: str = "Wavefunction") -> None:
+    """Reject unphysical values in one loaded wavefunction.
+
+    Kept outside the canonical wavefunction.py, which is shared verbatim
+    across plugins. Without this, NaN coordinates/occupations/coefficients
+    and negative primitive or EDF core exponents pass silently; a negative
+    core exponent even makes ``all_electrons`` NaN, which disables the
+    electron-count check below (``abs(nan - 1) > 0.1`` is False).
+    """
+    for name, values in (
+        ("coordinates", wfn.coords),
+        ("charges", wfn.charges),
+        ("exponents", wfn.exponents),
+        ("coefficients", wfn.coefficients),
+        ("occupations", wfn.occupations),
+        ("core exponents", wfn.core_exponents),
+        ("core coefficients", wfn.core_coefficients),
+    ):
+        if not np.isfinite(values).all():
+            raise ValueError(f"{label} wavefunction {name} are not finite numbers.")
+    if (wfn.exponents <= 0).any():
+        raise ValueError(f"{label} wavefunction has a non-positive Gaussian exponent.")
+    if (wfn.core_exponents <= 0).any():
+        raise ValueError(
+            f"{label} wavefunction has a non-positive core-density exponent."
+        )
+    if (wfn.occupations < 0).any():
+        raise ValueError(f"{label} wavefunction has a negative orbital occupation.")
+    n_atoms = len(wfn.symbols)
+    for name, centers in (("function", wfn.centers), ("core", wfn.core_centers)):
+        if len(centers) and (centers.min() < 0 or centers.max() >= n_atoms):
+            raise ValueError(f"{label} wavefunction has a {name} center out of range.")
+
+
 def validate_wavefunctions(
     wfn_n: Wavefunction,
     wfn_plus: Wavefunction | None = None,
@@ -119,6 +160,11 @@ def validate_wavefunctions(
         raise ValueError("A neutral (N) wavefunction is required.")
     if len(wfn_n.symbols) == 0:
         raise ValueError("Wavefunction has no atoms.")
+    validate_wavefunction(wfn_n, "N")
+    if wfn_plus is not None:
+        validate_wavefunction(wfn_plus, "N+1")
+    if wfn_minus is not None:
+        validate_wavefunction(wfn_minus, "N-1")
     if wfn_plus is None and wfn_minus is None:
         raise ValueError(
             "At least one of the N+1 (anion) or N-1 (cation) wavefunctions is required."
@@ -134,6 +180,22 @@ def validate_wavefunctions(
         if list(other.symbols) != list(wfn_n.symbols):
             raise GeometryMismatchError(
                 f"{label} wavefunction atom symbols do not match N."
+            )
+        if not np.allclose(other.charges, wfn_n.charges, atol=1e-3):
+            raise GeometryMismatchError(
+                f"{label} wavefunction nuclear charges do not match N."
+            )
+        expected = 1.0 if label == "N+1" else -1.0
+        electron_diff = other.all_electrons - wfn_n.all_electrons
+        # Occupations sum to the exact electron count even under Fermi
+        # smearing, and EDF core densities integrate to the core count
+        # (checked to ~1e-10 on Gaussian ECP .wfx files), so 0.1 electron
+        # of slack is ample for file rounding while still catching a
+        # wrong charge state.
+        if abs(electron_diff - expected) > 0.1:
+            raise ValueError(
+                f"{label} wavefunction has {electron_diff:+.2f} electrons "
+                f"relative to N, expected {expected:+.0f}."
             )
         diff = np.linalg.norm(other.coords - wfn_n.coords, axis=1)
         max_diff = float(diff.max(initial=0.0))
@@ -339,6 +401,12 @@ def compute_grid(
         wfn_n.coords, spacing=spacing, margin=margin
     )
     nx, ny, nz = len(xs), len(ys), len(zs)
+    if nx * ny * nz > MAX_GRID_POINTS:
+        raise ValueError(
+            f"Grid would have {nx * ny * nz:,} points "
+            f"(limit {MAX_GRID_POINTS:,}); increase the spacing or "
+            "reduce the margin."
+        )
     dv = float(np.prod(step))
 
     rho_n = _evaluate_density_grid(
@@ -483,6 +551,8 @@ def format_condensed_csv(
     *,
     plugin_version: str = "",
     paths: dict[str, str] | None = None,
+    spacing: float | None = None,
+    margin: float | None = None,
 ) -> str:
     """Format condensed atomic Fukui indices as CSV with `#` header comments."""
     buf = io.StringIO()
@@ -492,6 +562,14 @@ def format_condensed_csv(
         for label, key in (("N", "wfn_n"), ("N+1", "wfn_plus"), ("N-1", "wfn_minus")):
             if paths.get(key):
                 buf.write(f"# {label}: {ntpath.basename(paths[key])}\n")
+    if spacing is not None:
+        buf.write(f"# Grid spacing (bohr): {spacing:g}\n")
+    if margin is not None:
+        buf.write(f"# Grid margin (bohr): {margin:g}\n")
+    if integrals:
+        for q in QUANTITY_ORDER:
+            if q in integrals:
+                buf.write(f"# Integral {q}: {float(integrals[q]):.6f}\n")
     cols = [q for q in QUANTITY_ORDER if q in condensed]
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(["Index", "Atom", *cols])
@@ -506,141 +584,6 @@ def format_condensed_csv(
             sum_row.append(f"{float(sum(condensed[q])):.6f}")
         writer.writerow(sum_row)
     return buf.getvalue()
-
-
-def cache_key(
-    paths: dict[str, str],
-    spacing: float,
-    margin: float,
-    plugin_version: str = "",
-) -> str:
-    """Compute a SHA-256 cache key from wavefunction file contents and grid settings."""
-    digest = hashlib.sha256()
-    digest.update(f"v:{plugin_version}\0".encode())
-    digest.update(f"spacing:{float(spacing):.10g}\0".encode())
-    digest.update(f"margin:{float(margin):.10g}\0".encode())
-    for slot in ("wfn_n", "wfn_plus", "wfn_minus"):
-        digest.update(f"slot:{slot}\0".encode())
-        path = paths.get(slot) or ""
-        if path:
-            digest.update(b"present\0")
-            with open(path, "rb") as handle:
-                while True:
-                    chunk = handle.read(65536)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-        else:
-            digest.update(b"absent\0")
-    return digest.hexdigest()
-
-
-def save_cached_grid(
-    grid: FukuiGrid,
-    key: str,
-    cache_dir: str | None = None,
-) -> str | None:
-    """Save *grid* to ``<cache_dir>/<key>.npz`` atomically. Returns path or None."""
-    target_dir = cache_dir or CACHE_DIR
-    final_path = os.path.join(target_dir, f"{key}.npz")
-    tmp_path = os.path.join(target_dir, f"{key}.{os.getpid()}.tmp")
-    quantities = grid.available_quantities
-    meta = {
-        "symbols": list(grid.symbols),
-        "shape": list(grid.shape),
-        "quantities": quantities,
-        "integrals": {k: float(grid.integrals[k]) for k in quantities},
-        "electrons_n": float(grid.electrons_n),
-        "electrons_plus": (
-            None if grid.electrons_plus is None else float(grid.electrons_plus)
-        ),
-        "electrons_minus": (
-            None if grid.electrons_minus is None else float(grid.electrons_minus)
-        ),
-    }
-    arrays: dict[str, np.ndarray] = {
-        "meta": np.array(json.dumps(meta)),
-        "coords": np.asarray(grid.coords, dtype=float),
-        "origin": np.asarray(grid.origin, dtype=float),
-        "spacing": np.asarray(grid.spacing, dtype=float),
-    }
-    for q in quantities:
-        arrays[f"field_{q}"] = np.asarray(grid.fields[q], dtype=float)
-        arrays[f"condensed_{q}"] = np.asarray(grid.condensed[q], dtype=float)
-
-    try:
-        os.makedirs(target_dir, exist_ok=True)
-        with open(tmp_path, "wb") as handle:
-            np.savez_compressed(handle, **arrays)
-        os.replace(tmp_path, final_path)
-    except OSError as exc:
-        _LOG.warning("Fukui Function Analyzer: caching grid failed: %s", exc)
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        return None
-    return final_path
-
-
-def load_cached_grid(
-    key: str,
-    cache_dir: str | None = None,
-) -> FukuiGrid | None:
-    """Load a cached ``FukuiGrid`` for *key*, or return None if absent/invalid."""
-    path = os.path.join(cache_dir or CACHE_DIR, f"{key}.npz")
-    if not os.path.isfile(path):
-        return None
-    try:
-        with np.load(path, allow_pickle=False) as data:
-            meta = json.loads(str(data["meta"].item()))
-            symbols = [str(s) for s in meta["symbols"]]
-            shape = tuple(int(v) for v in meta["shape"])
-            if len(shape) != 3:
-                return None
-            coords = np.array(data["coords"], dtype=float)
-            origin = np.array(data["origin"], dtype=float)
-            spacing = np.array(data["spacing"], dtype=float)
-            quantities = [q for q in meta["quantities"] if q in QUANTITY_ORDER]
-            if not quantities:
-                return None
-            fields: dict[str, np.ndarray] = {}
-            condensed: dict[str, np.ndarray] = {}
-            integrals: dict[str, float] = {}
-            for q in quantities:
-                field_arr = np.array(data[f"field_{q}"], dtype=float)
-                cond_arr = np.array(data[f"condensed_{q}"], dtype=float)
-                if field_arr.shape != shape or cond_arr.shape != (len(symbols),):
-                    return None
-                fields[q] = field_arr
-                condensed[q] = cond_arr
-                integrals[q] = float(meta["integrals"][q])
-            return FukuiGrid(
-                symbols=symbols,
-                coords=coords,
-                origin=origin,
-                spacing=spacing,
-                shape=shape,
-                fields=fields,
-                integrals=integrals,
-                condensed=condensed,
-                electrons_n=float(meta["electrons_n"]),
-                electrons_plus=(
-                    None
-                    if meta.get("electrons_plus") is None
-                    else float(meta["electrons_plus"])
-                ),
-                electrons_minus=(
-                    None
-                    if meta.get("electrons_minus") is None
-                    else float(meta["electrons_minus"])
-                ),
-            )
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        _LOG.warning(
-            "Fukui Function Analyzer: ignoring unreadable cache %s: %s", path, exc
-        )
-        return None
 
 
 def write_cube(
