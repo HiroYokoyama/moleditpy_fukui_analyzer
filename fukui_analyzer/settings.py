@@ -42,6 +42,10 @@ LIMITS = {
     "opacity": (0.05, 1.0),
 }
 
+#: Decimal places shown by the GUI spin boxes; sanitize rounds to these so
+#: the stored value never differs from the displayed one.
+DECIMALS = {"spacing": 2, "margin": 1, "isovalue": 4, "opacity": 2}
+
 CHOICES = {
     "quantity": QUANTITIES,
 }
@@ -69,7 +73,8 @@ def sanitize(data):
             and math.isfinite(value)
         ):
             low, high = LIMITS[key]
-            out[key] = type(default)(min(max(value, low), high))
+            clamped = min(max(value, low), high)
+            out[key] = type(default)(round(clamped, DECIMALS[key]))
     return out
 
 

@@ -15,6 +15,7 @@ from fukui_analyzer.fukui import (
     build_grid_axes,
     compute_grid,
     format_condensed_csv,
+    MAX_GRID_POINTS,
     isosurface_meshes,
     validate_wavefunctions,
     write_cube,
@@ -102,12 +103,18 @@ def test_geometry_validation():
     with pytest.raises(ValueError, match="At least one"):
         validate_wavefunctions(wfn_n, None, None)
 
-    # Small perturbation within tolerance (0.01 bohr < 0.02 bohr) is accepted
+    # Small perturbation within tolerance (0.004 bohr < 0.005 bohr) is accepted
     slightly_shifted = copy.deepcopy(wfn_plus)
-    slightly_shifted.coords[0, 0] += 0.01
+    slightly_shifted.coords[0, 0] += 0.004
     validate_wavefunctions(wfn_n, slightly_shifted, None)
 
-    # Perturbation beyond tolerance (0.05 bohr > 0.02 bohr) is rejected
+    # 0.01 bohr already puts a -0.21 artifact minimum into f+; rejected
+    artifact = copy.deepcopy(wfn_plus)
+    artifact.coords[0, 0] += 0.01
+    with pytest.raises(GeometryMismatchError, match="geometry differs"):
+        validate_wavefunctions(wfn_n, artifact, None)
+
+    # Perturbation beyond tolerance is rejected
     shifted = copy.deepcopy(wfn_plus)
     shifted.coords[0, 0] += 0.05
     with pytest.raises(GeometryMismatchError, match="geometry differs"):
@@ -356,3 +363,45 @@ def test_electron_count_and_charge_validation():
     far_minus.occupations[0] -= 0.11
     with pytest.raises(ValueError, match="electrons relative to N"):
         validate_wavefunctions(wfn_n, None, far_minus)
+
+
+def test_grid_cap_rejects_before_allocation():
+    benzene = read_wfn(os.path.join(FOLDER, "benzene.wfn"))
+    plus = _clone_with_occ(benzene, benzene.occupations.copy())
+    plus.occupations[0] += 1.0
+    # GUI extremes: 207M points / ~10.8 GiB retained without the cap.
+    with pytest.raises(ValueError, match="points.*limit"):
+        compute_grid(benzene, plus, spacing=0.05, margin=12.0)
+    assert MAX_GRID_POINTS == 16_000_000
+
+
+def test_wavefunction_validation_outside_canonical():
+    wfn_n, wfn_plus, _ = _synthetic_h2o_triplet()
+    cases = []
+    bad = copy.deepcopy(wfn_plus); bad.coords[0, 0] = float("nan"); cases.append(bad)
+    bad = copy.deepcopy(wfn_plus); bad.occupations[0] = float("nan"); cases.append(bad)
+    bad = copy.deepcopy(wfn_plus); bad.coefficients[0, 0] = float("inf"); cases.append(bad)
+    bad = copy.deepcopy(wfn_plus); bad.exponents[0] = -1.0; cases.append(bad)
+    bad = copy.deepcopy(wfn_plus); bad.occupations[0] = -0.5; cases.append(bad)
+    # Negative EDF core exponent: all_electrons becomes NaN, which used
+    # to disable the electron-count check entirely.
+    bad = copy.deepcopy(wfn_plus)
+    bad.core_centers = np.array([0]); bad.core_exponents = np.array([-5.0])
+    bad.core_coefficients = np.array([1.0]); cases.append(bad)
+    for bad_wfn in cases:
+        with pytest.raises(ValueError):
+            validate_wavefunctions(wfn_n, bad_wfn, None)
+    # Valid EDF core passes.
+    good = copy.deepcopy(wfn_plus)
+    good.core_centers = np.array([0]); good.core_exponents = np.array([5.0])
+    good.core_coefficients = np.array([0.0])
+    validate_wavefunctions(wfn_n, good, None)
+
+
+def test_csv_includes_integrals_and_grid_params():
+    text = format_condensed_csv(
+        ["O"], {"f_plus": [1.0]}, {"f_plus": 0.99}, spacing=0.25, margin=4.0
+    )
+    assert "# Grid spacing (bohr): 0.25" in text
+    assert "# Grid margin (bohr): 4" in text
+    assert "# Integral f_plus: 0.990000" in text

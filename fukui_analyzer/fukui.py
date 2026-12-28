@@ -28,7 +28,20 @@ _SYMBOL_TO_ATOMIC_NUMBER = {sym: idx for idx, sym in enumerate(_ELEMENTS) if sym
 }
 
 #: Maximum allowed coordinate difference between N, N+1, and N-1 wavefunctions (bohr).
-GEOMETRY_TOLERANCE = 0.02
+#: The three states must share one geometry, so files from one calculation
+#: agree to print precision. 0.02 bohr was far too loose: shifting N+1 by
+#: that much puts a spurious -0.84 minimum into f+ (density-difference
+#: artifact), and even 0.01 bohr gives -0.21. 0.005 bohr still leaves ample
+#: room for coordinate rounding in .wfn/.wfx files.
+GEOMETRY_TOLERANCE = 0.005
+
+#: Upper bound on grid points, rejected before any allocation. The worst
+#: case (N, N+1 and N-1 all given) holds three density grids plus four
+#: Fukui fields = seven float64 arrays = 56 bytes/point, so 16M points
+#: peak at ~900 MB before isosurface copies. Without a cap, the GUI's
+#: finest spacing (0.05) and largest margin (12.0) on benzene ask for
+#: 207M points (~10.8 GiB retained).
+MAX_GRID_POINTS = 16_000_000
 
 #: Bragg-Slater covalent radii (Angstrom) used for Becke heteroatomic partitioning.
 #: Converted to bohr on use; fallback 1.0 Angstrom for unlisted elements.
@@ -102,6 +115,40 @@ class FukuiGrid:
         }
 
 
+def validate_wavefunction(wfn: Wavefunction, label: str = "Wavefunction") -> None:
+    """Reject unphysical values in one loaded wavefunction.
+
+    Kept outside the canonical wavefunction.py, which is shared verbatim
+    across plugins. Without this, NaN coordinates/occupations/coefficients
+    and negative primitive or EDF core exponents pass silently; a negative
+    core exponent even makes ``all_electrons`` NaN, which disables the
+    electron-count check below (``abs(nan - 1) > 0.1`` is False).
+    """
+    for name, values in (
+        ("coordinates", wfn.coords),
+        ("charges", wfn.charges),
+        ("exponents", wfn.exponents),
+        ("coefficients", wfn.coefficients),
+        ("occupations", wfn.occupations),
+        ("core exponents", wfn.core_exponents),
+        ("core coefficients", wfn.core_coefficients),
+    ):
+        if not np.isfinite(values).all():
+            raise ValueError(f"{label} wavefunction {name} are not finite numbers.")
+    if (wfn.exponents <= 0).any():
+        raise ValueError(f"{label} wavefunction has a non-positive Gaussian exponent.")
+    if (wfn.core_exponents <= 0).any():
+        raise ValueError(
+            f"{label} wavefunction has a non-positive core-density exponent."
+        )
+    if (wfn.occupations < 0).any():
+        raise ValueError(f"{label} wavefunction has a negative orbital occupation.")
+    n_atoms = len(wfn.symbols)
+    for name, centers in (("function", wfn.centers), ("core", wfn.core_centers)):
+        if len(centers) and (centers.min() < 0 or centers.max() >= n_atoms):
+            raise ValueError(f"{label} wavefunction has a {name} center out of range.")
+
+
 def validate_wavefunctions(
     wfn_n: Wavefunction,
     wfn_plus: Wavefunction | None = None,
@@ -113,6 +160,11 @@ def validate_wavefunctions(
         raise ValueError("A neutral (N) wavefunction is required.")
     if len(wfn_n.symbols) == 0:
         raise ValueError("Wavefunction has no atoms.")
+    validate_wavefunction(wfn_n, "N")
+    if wfn_plus is not None:
+        validate_wavefunction(wfn_plus, "N+1")
+    if wfn_minus is not None:
+        validate_wavefunction(wfn_minus, "N-1")
     if wfn_plus is None and wfn_minus is None:
         raise ValueError(
             "At least one of the N+1 (anion) or N-1 (cation) wavefunctions is required."
@@ -349,6 +401,12 @@ def compute_grid(
         wfn_n.coords, spacing=spacing, margin=margin
     )
     nx, ny, nz = len(xs), len(ys), len(zs)
+    if nx * ny * nz > MAX_GRID_POINTS:
+        raise ValueError(
+            f"Grid would have {nx * ny * nz:,} points "
+            f"(limit {MAX_GRID_POINTS:,}); increase the spacing or "
+            "reduce the margin."
+        )
     dv = float(np.prod(step))
 
     rho_n = _evaluate_density_grid(
@@ -493,6 +551,8 @@ def format_condensed_csv(
     *,
     plugin_version: str = "",
     paths: dict[str, str] | None = None,
+    spacing: float | None = None,
+    margin: float | None = None,
 ) -> str:
     """Format condensed atomic Fukui indices as CSV with `#` header comments."""
     buf = io.StringIO()
@@ -502,6 +562,14 @@ def format_condensed_csv(
         for label, key in (("N", "wfn_n"), ("N+1", "wfn_plus"), ("N-1", "wfn_minus")):
             if paths.get(key):
                 buf.write(f"# {label}: {ntpath.basename(paths[key])}\n")
+    if spacing is not None:
+        buf.write(f"# Grid spacing (bohr): {spacing:g}\n")
+    if margin is not None:
+        buf.write(f"# Grid margin (bohr): {margin:g}\n")
+    if integrals:
+        for q in QUANTITY_ORDER:
+            if q in integrals:
+                buf.write(f"# Integral {q}: {float(integrals[q]):.6f}\n")
     cols = [q for q in QUANTITY_ORDER if q in condensed]
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(["Index", "Atom", *cols])

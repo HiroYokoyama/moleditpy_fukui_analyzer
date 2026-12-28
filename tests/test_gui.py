@@ -247,6 +247,11 @@ def test_settings_roundtrip():
     assert clean["opacity"] == 0.5
     assert clean["smooth"] is False
 
+    # Stored values match spin-box display precision.
+    precise = settings.sanitize({"spacing": 0.051, "margin": 4.04})
+    assert precise["spacing"] == 0.05
+    assert precise["margin"] == 4.0
+
     assert settings.save_settings(clean)
     assert settings.load_settings() == clean
 
@@ -484,7 +489,9 @@ def test_restore_condensed_symbol_mismatch_not_shown(context, qapp, h2o_triplet_
     window.close()
 
 
-def test_host_other_molecule_clears_restored_table(context, qapp, h2o_triplet_files):
+def test_host_other_molecule_keeps_table_but_blocks_export(
+    context, qapp, h2o_triplet_files
+):
     from rdkit import Chem
 
     p_n, p_plus, _ = h2o_triplet_files
@@ -501,12 +508,87 @@ def test_host_other_molecule_clears_restored_table(context, qapp, h2o_triplet_fi
     assert window.table.rowCount() == 4
     assert window.export_button.isEnabled()
 
-    # Host loads a different molecule: the restored table belongs to the
-    # old molecule and must be cleared, not left exportable.
+    # Host loads a different molecule: the restored table may be the
+    # only copy, so it is kept (and still saved to the project) but
+    # export is blocked while another molecule is shown.
     context.current_molecule = Chem.MolFromSmiles("CC")
     window.follow_host()
+    assert window._restored_condensed == {"f_plus": [0.8, 0.1, 0.1]}
+    assert window.table.rowCount() == 4
+    assert not window.export_button.isEnabled()
+    assert "another molecule" in window.status.text()
+    assert window.state_for_project()["condensed"] == {"f_plus": [0.8, 0.1, 0.1]}
+    window.close()
+
+
+def test_spacing_change_blocks_export_until_reverted(
+    context, qapp, h2o_triplet_files
+):
+    p_n, p_plus, p_minus = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+    assert window.load_file("wfn_minus", p_minus)
+    window.spacing_spin.setValue(0.5)
+    window.margin_spin.setValue(2.5)
+    window.calculate_button.click()
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
+    assert window.export_button.isEnabled()
+    assert window.export_cube_button.isEnabled()
+
+    window.spacing_spin.setValue(0.25)
+    assert not window.export_button.isEnabled()
+    assert not window.export_cube_button.isEnabled()
+    assert "stale" in window.status.text()
+    window.export_csv()  # direct call also refused
+    assert "blocked" in window.status.text()
+
+    window.spacing_spin.setValue(0.5)
+    assert window.export_button.isEnabled()
+    window.margin_spin.setValue(3.0)
+    assert not window.export_button.isEnabled()
+    window.close()
+
+
+def test_restore_invalid_data_dropped_gracefully(context, qapp, h2o_triplet_files):
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Extensions/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    # Bad integral value used to raise an uncaught ValueError.
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": "bad"},
+        },
+    )
+    assert window._restored_condensed == {"f_plus": [0.8, 0.1, 0.1]}
+    assert window._restored_integrals == {}
+    # NaN condensed values are dropped, not displayed/exported.
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": p_plus},
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [float("nan"), 0.1, 0.1]},
+            "integrals": {"f_plus": float("inf")},
+        },
+    )
     assert window._restored_condensed is None
-    assert window._restored_symbols is None
     assert window.table.rowCount() == 0
+    assert not window.export_button.isEnabled()
+    # A wavefunction file that fails to load must not leave an
+    # exportable restored table behind.
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": "/nonexistent/h2o_plus.wfn"},
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": 1.0},
+        },
+    )
+    assert window._restored_condensed is None
     assert not window.export_button.isEnabled()
     window.close()
