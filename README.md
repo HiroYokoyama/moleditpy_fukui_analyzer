@@ -8,6 +8,10 @@ A [MoleditPy](https://github.com/HiroYokoyama/python_molecular_editor) plugin fo
 Fukui function ($f^+$, $f^-$, $f^0$) and dual descriptor ($\Delta f$) analysis from quantum-chemical
 wavefunction files (`.wfn` or `.wfx`).
 
+![Dual descriptor isosurface of water: positive (blue) and negative (red) lobes](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_fukui_analyzer/main/img/fukui_3d.png)
+
+*Water ($\text{H}_2\text{O}$): dual descriptor $\Delta f(\mathbf{r})$ positive (blue) and negative (red) isosurface lobes rendered in 3D.*
+
 ## Features
 
 - Evaluates finite-difference Fukui functions on a 3D Cartesian grid in atomic units:
