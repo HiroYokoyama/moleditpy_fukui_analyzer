@@ -526,9 +526,7 @@ def test_host_other_molecule_keeps_table_but_blocks_export(
     window.close()
 
 
-def test_spacing_change_blocks_export_until_reverted(
-    context, qapp, h2o_triplet_files
-):
+def test_spacing_change_blocks_export_until_reverted(context, qapp, h2o_triplet_files):
     p_n, p_plus, p_minus = h2o_triplet_files
     context.menus["Extensions/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
@@ -626,9 +624,7 @@ def test_stale_results_stay_stale_across_project_save_restore(
     assert saved["result_params"] == {"spacing": 0.5, "margin": 2.5}
 
     # Restoring that state must not make the stale table fresh again.
-    window.restore(
-        {"wfn_n": saved["wfn_n"], "wfn_plus": saved["wfn_plus"]}, saved
-    )
+    window.restore({"wfn_n": saved["wfn_n"], "wfn_plus": saved["wfn_plus"]}, saved)
     assert window._result_params == (0.5, 2.5)
     assert window._results_stale()
     assert not window.export_button.isEnabled()

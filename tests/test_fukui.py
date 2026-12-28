@@ -9,13 +9,13 @@ import numpy as np
 import pytest
 
 from fukui_analyzer.fukui import (
+    MAX_GRID_POINTS,
     CalculationCancelled,
     GeometryMismatchError,
     becke_weights,
     build_grid_axes,
     compute_grid,
     format_condensed_csv,
-    MAX_GRID_POINTS,
     isosurface_meshes,
     validate_wavefunctions,
     write_cube,
@@ -378,22 +378,35 @@ def test_grid_cap_rejects_before_allocation():
 def test_wavefunction_validation_outside_canonical():
     wfn_n, wfn_plus, _ = _synthetic_h2o_triplet()
     cases = []
-    bad = copy.deepcopy(wfn_plus); bad.coords[0, 0] = float("nan"); cases.append(bad)
-    bad = copy.deepcopy(wfn_plus); bad.occupations[0] = float("nan"); cases.append(bad)
-    bad = copy.deepcopy(wfn_plus); bad.coefficients[0, 0] = float("inf"); cases.append(bad)
-    bad = copy.deepcopy(wfn_plus); bad.exponents[0] = -1.0; cases.append(bad)
-    bad = copy.deepcopy(wfn_plus); bad.occupations[0] = -0.5; cases.append(bad)
+    bad = copy.deepcopy(wfn_plus)
+    bad.coords[0, 0] = float("nan")
+    cases.append(bad)
+    bad = copy.deepcopy(wfn_plus)
+    bad.occupations[0] = float("nan")
+    cases.append(bad)
+    bad = copy.deepcopy(wfn_plus)
+    bad.coefficients[0, 0] = float("inf")
+    cases.append(bad)
+    bad = copy.deepcopy(wfn_plus)
+    bad.exponents[0] = -1.0
+    cases.append(bad)
+    bad = copy.deepcopy(wfn_plus)
+    bad.occupations[0] = -0.5
+    cases.append(bad)
     # Negative EDF core exponent: all_electrons becomes NaN, which used
     # to disable the electron-count check entirely.
     bad = copy.deepcopy(wfn_plus)
-    bad.core_centers = np.array([0]); bad.core_exponents = np.array([-5.0])
-    bad.core_coefficients = np.array([1.0]); cases.append(bad)
+    bad.core_centers = np.array([0])
+    bad.core_exponents = np.array([-5.0])
+    bad.core_coefficients = np.array([1.0])
+    cases.append(bad)
     for bad_wfn in cases:
         with pytest.raises(ValueError):
             validate_wavefunctions(wfn_n, bad_wfn, None)
     # Valid EDF core passes.
     good = copy.deepcopy(wfn_plus)
-    good.core_centers = np.array([0]); good.core_exponents = np.array([5.0])
+    good.core_centers = np.array([0])
+    good.core_exponents = np.array([5.0])
     good.core_coefficients = np.array([0.0])
     validate_wavefunctions(wfn_n, good, None)
 

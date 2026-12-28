@@ -119,9 +119,7 @@ def parse_result_params(value):
     else:
         return None
     if any(
-        not isinstance(v, (int, float))
-        or isinstance(v, bool)
-        or not math.isfinite(v)
+        not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v)
         for v in pair
     ):
         return None
