@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import csv
 import io
+import math
+import ntpath
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -100,6 +102,8 @@ def validate_wavefunctions(
     """Verify that at least one charged state is given and all geometries match."""
     if wfn_n is None:
         raise ValueError("A neutral (N) wavefunction is required.")
+    if len(wfn_n.symbols) == 0:
+        raise ValueError("Wavefunction has no atoms.")
     if wfn_plus is None and wfn_minus is None:
         raise ValueError(
             "At least one of the N+1 (anion) or N-1 (cation) wavefunctions is required."
@@ -207,9 +211,11 @@ def build_grid_axes(
     margin: float = 4.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build 1D Cartesian axes (xs, ys, zs), origin (3,), and spacing (3,) in bohr."""
-    if spacing <= 0:
+    if len(coords) == 0:
+        raise ValueError("Coordinates must contain at least one atom.")
+    if not math.isfinite(spacing) or spacing <= 0:
         raise ValueError("Grid spacing must be positive.")
-    if margin < 0:
+    if not math.isfinite(margin) or margin < 0:
         raise ValueError("Grid margin must be non-negative.")
     lo = coords.min(axis=0) - margin
     hi = coords.max(axis=0) + margin
@@ -261,14 +267,19 @@ def _evaluate_density_grid(
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(eval_slice, iz) for iz in range(nz)]
-            for fut in futures:
-                if check_cancel is not None:
-                    check_cancel()
-                iz, rho_slice = fut.result()
-                result[:, :, iz] = rho_slice
-                completed += 1
-                if progress is not None:
-                    progress(stage, completed / nz)
+            try:
+                for fut in futures:
+                    if check_cancel is not None:
+                        check_cancel()
+                    iz, rho_slice = fut.result()
+                    result[:, :, iz] = rho_slice
+                    completed += 1
+                    if progress is not None:
+                        progress(stage, completed / nz)
+            except BaseException:
+                for pending in futures:
+                    pending.cancel()
+                raise
 
     return result
 
@@ -414,7 +425,7 @@ def isosurface_meshes(
     if quantity not in grid.fields:
         raise KeyError(f"Quantity {quantity!r} is not available in this FukuiGrid.")
     iso = abs(float(isovalue))
-    if iso <= 0:
+    if not math.isfinite(iso) or iso <= 0:
         raise ValueError("Isovalue must be positive.")
 
     import pyvista as pv
@@ -435,7 +446,12 @@ def isosurface_meshes(
             try:
                 mesh = mesh.smooth_taubin(n_iter=20, pass_band=0.1)
             except Exception:  # noqa: BLE001
-                mesh = mesh.smooth(n_iter=20)
+                try:
+                    mesh = mesh.smooth(n_iter=20)
+                except Exception:  # noqa: BLE001
+                    pass
+        if mesh.n_points == 0 or mesh.n_cells == 0:
+            return None
         return mesh
 
     pos_mesh = extract(iso) if float(values.max()) >= iso else None
@@ -458,7 +474,7 @@ def format_condensed_csv(
     if paths:
         for label, key in (("N", "wfn_n"), ("N+1", "wfn_plus"), ("N-1", "wfn_minus")):
             if paths.get(key):
-                buf.write(f"# {label}: {os.path.basename(paths[key])}\n")
+                buf.write(f"# {label}: {ntpath.basename(paths[key])}\n")
     cols = [q for q in QUANTITY_ORDER if q in condensed]
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(["Index", "Atom", *cols])
@@ -467,7 +483,7 @@ def format_condensed_csv(
         for q in cols:
             row.append(f"{float(condensed[q][idx]):.6f}")
         writer.writerow(row)
-    if integrals:
+    if cols:
         sum_row = ["", "Sum"]
         for q in cols:
             sum_row.append(f"{float(sum(condensed[q])):.6f}")
