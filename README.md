@@ -35,7 +35,7 @@ wavefunction files (`.wfn` or `.wfx`).
 
 1. Run single-point calculations at the **same molecular geometry** for the neutral (N) state and
    the anion (N+1) and/or cation (N−1) states, writing `.wfn` or `.wfx` files.
-2. Open **Extensions ▸ Fukui Function Analyzer...** in MoleditPy.
+2. Open **Analysis ▸ Wavefunction ▸ Fukui Function Analyzer...** in MoleditPy.
 3. Load the neutral (N) wavefunction and at least one of N+1 (anion) or N−1 (cation).
 4. Adjust grid spacing and margin if needed, then click **Calculate**.
 5. Switch between f⁺, f⁻, f⁰, and Dual descriptor (Δf), adjust the isovalue,
