@@ -7,14 +7,31 @@ All numerical grids and integrals are in atomic units (bohr, electrons / bohr^3)
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+import json
+import logging
+import math
+import ntpath
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from .wavefunction import BOHR_TO_ANGSTROM, Wavefunction
+from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, Wavefunction
+
+_LOG = logging.getLogger(__name__)
+
+#: Default on-disk cache directory for computed FukuiGrid results.
+CACHE_DIR = os.path.join(
+    os.path.expanduser("~"), ".moleditpy", "fukui_analyzer", "cache"
+)
+
+_SYMBOL_TO_ATOMIC_NUMBER = {sym: idx for idx, sym in enumerate(_ELEMENTS) if sym} | {
+    "D": 1,
+    "T": 1,
+}
 
 #: Maximum allowed coordinate difference between N, N+1, and N-1 wavefunctions (bohr).
 GEOMETRY_TOLERANCE = 0.02
@@ -100,6 +117,8 @@ def validate_wavefunctions(
     """Verify that at least one charged state is given and all geometries match."""
     if wfn_n is None:
         raise ValueError("A neutral (N) wavefunction is required.")
+    if len(wfn_n.symbols) == 0:
+        raise ValueError("Wavefunction has no atoms.")
     if wfn_plus is None and wfn_minus is None:
         raise ValueError(
             "At least one of the N+1 (anion) or N-1 (cation) wavefunctions is required."
@@ -207,9 +226,11 @@ def build_grid_axes(
     margin: float = 4.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build 1D Cartesian axes (xs, ys, zs), origin (3,), and spacing (3,) in bohr."""
-    if spacing <= 0:
+    if len(coords) == 0:
+        raise ValueError("Coordinates must contain at least one atom.")
+    if not math.isfinite(spacing) or spacing <= 0:
         raise ValueError("Grid spacing must be positive.")
-    if margin < 0:
+    if not math.isfinite(margin) or margin < 0:
         raise ValueError("Grid margin must be non-negative.")
     lo = coords.min(axis=0) - margin
     hi = coords.max(axis=0) + margin
@@ -261,14 +282,19 @@ def _evaluate_density_grid(
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(eval_slice, iz) for iz in range(nz)]
-            for fut in futures:
-                if check_cancel is not None:
-                    check_cancel()
-                iz, rho_slice = fut.result()
-                result[:, :, iz] = rho_slice
-                completed += 1
-                if progress is not None:
-                    progress(stage, completed / nz)
+            try:
+                for fut in futures:
+                    if check_cancel is not None:
+                        check_cancel()
+                    iz, rho_slice = fut.result()
+                    result[:, :, iz] = rho_slice
+                    completed += 1
+                    if progress is not None:
+                        progress(stage, completed / nz)
+            except BaseException:
+                for pending in futures:
+                    pending.cancel()
+                raise
 
     return result
 
@@ -414,7 +440,7 @@ def isosurface_meshes(
     if quantity not in grid.fields:
         raise KeyError(f"Quantity {quantity!r} is not available in this FukuiGrid.")
     iso = abs(float(isovalue))
-    if iso <= 0:
+    if not math.isfinite(iso) or iso <= 0:
         raise ValueError("Isovalue must be positive.")
 
     import pyvista as pv
@@ -435,7 +461,14 @@ def isosurface_meshes(
             try:
                 mesh = mesh.smooth_taubin(n_iter=20, pass_band=0.1)
             except Exception:  # noqa: BLE001
-                mesh = mesh.smooth(n_iter=20)
+                try:
+                    mesh = mesh.smooth(n_iter=20)
+                except Exception as exc:  # noqa: BLE001
+                    _LOG.debug(
+                        "Fukui Function Analyzer: mesh smoothing skipped: %s", exc
+                    )
+        if mesh.n_points == 0 or mesh.n_cells == 0:
+            return None
         return mesh
 
     pos_mesh = extract(iso) if float(values.max()) >= iso else None
@@ -458,7 +491,7 @@ def format_condensed_csv(
     if paths:
         for label, key in (("N", "wfn_n"), ("N+1", "wfn_plus"), ("N-1", "wfn_minus")):
             if paths.get(key):
-                buf.write(f"# {label}: {os.path.basename(paths[key])}\n")
+                buf.write(f"# {label}: {ntpath.basename(paths[key])}\n")
     cols = [q for q in QUANTITY_ORDER if q in condensed]
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(["Index", "Atom", *cols])
@@ -467,9 +500,194 @@ def format_condensed_csv(
         for q in cols:
             row.append(f"{float(condensed[q][idx]):.6f}")
         writer.writerow(row)
-    if integrals:
+    if cols:
         sum_row = ["", "Sum"]
         for q in cols:
             sum_row.append(f"{float(sum(condensed[q])):.6f}")
         writer.writerow(sum_row)
     return buf.getvalue()
+
+
+def cache_key(
+    paths: dict[str, str],
+    spacing: float,
+    margin: float,
+    plugin_version: str = "",
+) -> str:
+    """Compute a SHA-256 cache key from wavefunction file contents and grid settings."""
+    digest = hashlib.sha256()
+    digest.update(f"v:{plugin_version}\0".encode())
+    digest.update(f"spacing:{float(spacing):.10g}\0".encode())
+    digest.update(f"margin:{float(margin):.10g}\0".encode())
+    for slot in ("wfn_n", "wfn_plus", "wfn_minus"):
+        digest.update(f"slot:{slot}\0".encode())
+        path = paths.get(slot) or ""
+        if path:
+            digest.update(b"present\0")
+            with open(path, "rb") as handle:
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+        else:
+            digest.update(b"absent\0")
+    return digest.hexdigest()
+
+
+def save_cached_grid(
+    grid: FukuiGrid,
+    key: str,
+    cache_dir: str | None = None,
+) -> str | None:
+    """Save *grid* to ``<cache_dir>/<key>.npz`` atomically. Returns path or None."""
+    target_dir = cache_dir or CACHE_DIR
+    final_path = os.path.join(target_dir, f"{key}.npz")
+    tmp_path = os.path.join(target_dir, f"{key}.{os.getpid()}.tmp")
+    quantities = grid.available_quantities
+    meta = {
+        "symbols": list(grid.symbols),
+        "shape": list(grid.shape),
+        "quantities": quantities,
+        "integrals": {k: float(grid.integrals[k]) for k in quantities},
+        "electrons_n": float(grid.electrons_n),
+        "electrons_plus": (
+            None if grid.electrons_plus is None else float(grid.electrons_plus)
+        ),
+        "electrons_minus": (
+            None if grid.electrons_minus is None else float(grid.electrons_minus)
+        ),
+    }
+    arrays: dict[str, np.ndarray] = {
+        "meta": np.array(json.dumps(meta)),
+        "coords": np.asarray(grid.coords, dtype=float),
+        "origin": np.asarray(grid.origin, dtype=float),
+        "spacing": np.asarray(grid.spacing, dtype=float),
+    }
+    for q in quantities:
+        arrays[f"field_{q}"] = np.asarray(grid.fields[q], dtype=float)
+        arrays[f"condensed_{q}"] = np.asarray(grid.condensed[q], dtype=float)
+
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        with open(tmp_path, "wb") as handle:
+            np.savez_compressed(handle, **arrays)
+        os.replace(tmp_path, final_path)
+    except OSError as exc:
+        _LOG.warning("Fukui Function Analyzer: caching grid failed: %s", exc)
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        return None
+    return final_path
+
+
+def load_cached_grid(
+    key: str,
+    cache_dir: str | None = None,
+) -> FukuiGrid | None:
+    """Load a cached ``FukuiGrid`` for *key*, or return None if absent/invalid."""
+    path = os.path.join(cache_dir or CACHE_DIR, f"{key}.npz")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            meta = json.loads(str(data["meta"].item()))
+            symbols = [str(s) for s in meta["symbols"]]
+            shape = tuple(int(v) for v in meta["shape"])
+            if len(shape) != 3:
+                return None
+            coords = np.array(data["coords"], dtype=float)
+            origin = np.array(data["origin"], dtype=float)
+            spacing = np.array(data["spacing"], dtype=float)
+            quantities = [q for q in meta["quantities"] if q in QUANTITY_ORDER]
+            if not quantities:
+                return None
+            fields: dict[str, np.ndarray] = {}
+            condensed: dict[str, np.ndarray] = {}
+            integrals: dict[str, float] = {}
+            for q in quantities:
+                field_arr = np.array(data[f"field_{q}"], dtype=float)
+                cond_arr = np.array(data[f"condensed_{q}"], dtype=float)
+                if field_arr.shape != shape or cond_arr.shape != (len(symbols),):
+                    return None
+                fields[q] = field_arr
+                condensed[q] = cond_arr
+                integrals[q] = float(meta["integrals"][q])
+            return FukuiGrid(
+                symbols=symbols,
+                coords=coords,
+                origin=origin,
+                spacing=spacing,
+                shape=shape,
+                fields=fields,
+                integrals=integrals,
+                condensed=condensed,
+                electrons_n=float(meta["electrons_n"]),
+                electrons_plus=(
+                    None
+                    if meta.get("electrons_plus") is None
+                    else float(meta["electrons_plus"])
+                ),
+                electrons_minus=(
+                    None
+                    if meta.get("electrons_minus") is None
+                    else float(meta["electrons_minus"])
+                ),
+            )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _LOG.warning(
+            "Fukui Function Analyzer: ignoring unreadable cache %s: %s", path, exc
+        )
+        return None
+
+
+def write_cube(
+    path: str | os.PathLike[str],
+    wfn: Wavefunction | None,
+    grid: FukuiGrid,
+    quantity: str,
+    *,
+    plugin_version: str = "",
+) -> None:
+    """Write *quantity* from *grid* in standard Gaussian ``.cube`` format (Bohr)."""
+    if quantity not in grid.fields:
+        raise KeyError(f"Quantity {quantity!r} is not available in this FukuiGrid.")
+
+    values = grid.fields[quantity]
+    nx, ny, nz = grid.shape
+    origin = grid.origin
+    dx, dy, dz = grid.spacing
+    n_atoms = len(grid.symbols)
+
+    version_tag = f" v{plugin_version}" if plugin_version else ""
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(f"Fukui Function Analyzer{version_tag} - {quantity}\n")
+        handle.write("Real-space Fukui descriptor in atomic units (bohr, e/bohr^3)\n")
+        handle.write(
+            f"{n_atoms:5d}{origin[0]:12.6f}{origin[1]:12.6f}{origin[2]:12.6f}\n"
+        )
+        handle.write(f"{nx:5d}{dx:12.6f}{0.0:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{ny:5d}{0.0:12.6f}{dy:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{dz:12.6f}\n")
+
+        for idx, (sym, xyz) in enumerate(zip(grid.symbols, grid.coords)):
+            if wfn is not None and idx < len(wfn.charges):
+                charge = float(wfn.charges[idx])
+            else:
+                charge = float(_SYMBOL_TO_ATOMIC_NUMBER.get(sym, 0))
+            atomic_num = _SYMBOL_TO_ATOMIC_NUMBER.get(sym, 0)
+            if atomic_num == 0 and charge > 0:
+                atomic_num = round(charge)
+            handle.write(
+                f"{atomic_num:5d}{charge:12.6f}"
+                f"{float(xyz[0]):12.6f}{float(xyz[1]):12.6f}{float(xyz[2]):12.6f}\n"
+            )
+
+        for ix in range(nx):
+            for iy in range(ny):
+                row = values[ix, iy, :]
+                for start in range(0, nz, 6):
+                    chunk = row[start : start + 6]
+                    handle.write("".join(f"{float(v):13.5E}" for v in chunk) + "\n")

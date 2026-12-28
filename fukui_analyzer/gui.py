@@ -35,10 +35,14 @@ from .fukui import (
     CalculationCancelled,
     FukuiGrid,
     GeometryMismatchError,
+    cache_key,
     compute_grid,
     format_condensed_csv,
     isosurface_meshes,
+    load_cached_grid,
+    save_cached_grid,
     validate_wavefunctions,
+    write_cube,
 )
 from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 
@@ -76,19 +80,23 @@ def build_molecule(wfn):
     mol = Chem.RWMol()
     conformer = Chem.Conformer(len(wfn.symbols))
     table = Chem.GetPeriodicTable()
+    isotopes = {"D": 2, "T": 3}
     for index, (symbol, xyz) in enumerate(
         zip(wfn.symbols, wfn.coords * BOHR_TO_ANGSTROM)
     ):
+        lookup = "H" if symbol in isotopes else symbol
         try:
-            number = table.GetAtomicNumber(symbol)
+            number = table.GetAtomicNumber(lookup)
         except RuntimeError:
             number = 0
         atom = Chem.Atom(number)
+        if symbol in isotopes:
+            atom.SetIsotope(isotopes[symbol])
         atom.SetNoImplicit(True)
         mol.AddAtom(atom)
         conformer.SetAtomPosition(index, Point3D(*map(float, xyz)))
     mol.AddConformer(conformer)
-    if all(atom.GetAtomicNum() for atom in mol.GetAtoms()):
+    if mol.GetNumAtoms() > 1 and all(atom.GetAtomicNum() for atom in mol.GetAtoms()):
         rdDetermineBonds.DetermineConnectivity(mol)
     result = mol.GetMol()
     result.UpdatePropertyCache(strict=False)
@@ -182,9 +190,11 @@ class FukuiDialog(QDialog):
         self._restored_integrals: dict[str, float] | None = None
         self._restored_symbols: list[str] | None = None
         self._worker: FukuiWorker | None = None
+        self._pending_cache_key: str | None = None
         self._progress: QProgressDialog | None = None
         self._molecule = None
         self._molecule_actors = {}
+        self._overlay_actors = {}
         self._moved = None
         self._last_dir = ""
 
@@ -335,6 +345,10 @@ class FukuiDialog(QDialog):
 
         bottom = QHBoxLayout()
         bottom.addStretch(1)
+        self.export_cube_button = QPushButton("Export Cube...")
+        self.export_cube_button.setEnabled(False)
+        self.export_cube_button.clicked.connect(self.export_cube)
+        bottom.addWidget(self.export_cube_button)
         self.export_button = QPushButton("Export CSV...")
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.export_csv)
@@ -376,6 +390,7 @@ class FukuiDialog(QDialog):
         qty = self.quantity_combo.currentData()
         if qty:
             self._store_setting("quantity", qty)
+            self._update_buttons()
             self.draw()
 
     def _on_display_changed(self, *_args):
@@ -403,8 +418,31 @@ class FukuiDialog(QDialog):
         if path:
             self.load_file(slot, path)
 
+    def _invalidate_results(self):
+        """Clear any computed or restored results and remove the 3D overlay."""
+        self.grid = None
+        self._restored_condensed = None
+        self._restored_integrals = None
+        self._restored_symbols = None
+        self._moved = None
+        self.table.setRowCount(0)
+        try:
+            self.clear_overlay()
+        except (RuntimeError, AttributeError):
+            self._overlay_actors = {}
+        ready = self.wfns["wfn_n"] is not None and (
+            self.wfns["wfn_plus"] is not None or self.wfns["wfn_minus"] is not None
+        )
+        self.status.setText(
+            "Wavefunctions loaded. Click Calculate to compute Fukui functions."
+            if ready
+            else "Load N and at least one of N+1 or N−1 wavefunction files."
+        )
+
     def load_file(self, slot, path, *, show_molecule=True):
         """Load a .wfn/.wfx file into *slot* ('wfn_n', 'wfn_plus', or 'wfn_minus')."""
+        if self._worker is not None:
+            return False
         try:
             wfn = read_wfn(path)
         except (OSError, WfnError) as exc:
@@ -420,7 +458,7 @@ class FukuiDialog(QDialog):
                 validate_wavefunctions(
                     candidate["wfn_n"], candidate["wfn_plus"], candidate["wfn_minus"]
                 )
-            except GeometryMismatchError as exc:
+            except (GeometryMismatchError, ValueError) as exc:
                 QMessageBox.critical(self, PLUGIN_NAME, str(exc))
                 return False
 
@@ -433,6 +471,7 @@ class FukuiDialog(QDialog):
         if slot in self.clear_buttons:
             self.clear_buttons[slot].setEnabled(True)
 
+        self._invalidate_results()
         if slot == "wfn_n" and show_molecule:
             self._load_molecule_into_host(wfn)
 
@@ -440,12 +479,13 @@ class FukuiDialog(QDialog):
         return True
 
     def clear_file(self, slot):
-        if slot not in self.clear_buttons:
+        if slot not in self.clear_buttons or self._worker is not None:
             return
         self.wfns[slot] = None
         self.paths[slot] = ""
         self.file_labels[slot].setText("Not loaded (optional)")
         self.clear_buttons[slot].setEnabled(False)
+        self._invalidate_results()
         self._update_buttons()
 
     def _load_molecule_into_host(self, wfn):
@@ -469,13 +509,23 @@ class FukuiDialog(QDialog):
             self.wfns["wfn_plus"] is not None or self.wfns["wfn_minus"] is not None
         )
         busy = self._worker is not None
+        for btn in self.browse_buttons.values():
+            btn.setEnabled(not busy)
+        for slot, btn in self.clear_buttons.items():
+            btn.setEnabled(not busy and bool(self.paths[slot]))
         self.calculate_button.setEnabled(ready and not busy)
         self.calculate_button.setText(
             "Recalculate" if self.grid is not None else "Calculate"
         )
         self.redraw_button.setEnabled(self.grid is not None and not busy)
         has_table = self.grid is not None or self._restored_condensed is not None
-        self.export_button.setEnabled(has_table)
+        self.export_button.setEnabled(has_table and not busy)
+        can_export_cube = (
+            self.grid is not None
+            and not busy
+            and self.settings["quantity"] in self.grid.fields
+        )
+        self.export_cube_button.setEnabled(can_export_cube)
 
     # -- calculation ------------------------------------------------------
 
@@ -490,6 +540,25 @@ class FukuiDialog(QDialog):
             QMessageBox.critical(self, PLUGIN_NAME, str(exc))
             return
 
+        key = None
+        try:
+            key = cache_key(
+                self.paths,
+                self.settings["spacing"],
+                self.settings["margin"],
+                PLUGIN_VERSION,
+            )
+        except OSError:
+            key = None
+
+        if key is not None:
+            cached_grid = load_cached_grid(key)
+            if cached_grid is not None:
+                self._apply_grid(cached_grid, cached=True)
+                self._update_buttons()
+                return
+
+        self._pending_cache_key = key
         worker = FukuiWorker(
             self.wfns["wfn_n"],
             self.wfns["wfn_plus"],
@@ -499,10 +568,12 @@ class FukuiDialog(QDialog):
             self,
         )
         self._worker = worker
-        worker.progress.connect(self._on_progress)
-        worker.succeeded.connect(self._on_succeeded)
-        worker.failed.connect(self._on_failed)
-        worker.finished.connect(self._on_worker_finished)
+        worker.progress.connect(
+            lambda stage, pct, w=worker: self._on_progress(stage, pct, w)
+        )
+        worker.succeeded.connect(lambda g, w=worker: self._on_succeeded(g, w))
+        worker.failed.connect(lambda msg, w=worker: self._on_failed(msg, w))
+        worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
 
         self._progress = QProgressDialog(
             "Calculating Fukui grid...", "Cancel", 0, 100, self
@@ -510,6 +581,8 @@ class FukuiDialog(QDialog):
         self._progress.setWindowTitle(PLUGIN_NAME)
         self._progress.setWindowModality(Qt.WindowModal)
         self._progress.setMinimumDuration(400)
+        self._progress.setAutoClose(False)
+        self._progress.setAutoReset(False)
         self._progress.canceled.connect(self._cancel_calculation)
 
         self._update_buttons()
@@ -521,12 +594,16 @@ class FukuiDialog(QDialog):
             self._worker.requestInterruption()
             self.status.setText("Calculation cancelled.")
 
-    def _on_progress(self, stage, percent):
+    def _on_progress(self, stage, percent, worker=None):
+        if worker is not None and (
+            worker is not self._worker or worker.isInterruptionRequested()
+        ):
+            return
         if self._progress is not None:
             self._progress.setLabelText(stage)
             self._progress.setValue(percent)
 
-    def _on_succeeded(self, grid: FukuiGrid):
+    def _apply_grid(self, grid: FukuiGrid, *, cached: bool = False):
         self.grid = grid
         self._restored_condensed = None
         self._restored_integrals = None
@@ -543,23 +620,43 @@ class FukuiDialog(QDialog):
                 self.quantity_combo.blockSignals(False)
 
         self._populate_table(grid.symbols, grid.condensed, grid.integrals)
-        self._update_status_summary(grid.integrals, grid.shape)
+        self._update_status_summary(grid.integrals, grid.shape, cached=cached)
         self.draw()
         self.context.mark_project_modified()
 
-    def _on_failed(self, message):
+    def _on_succeeded(self, grid: FukuiGrid, worker=None):
+        if worker is not None and (
+            worker is not self._worker or worker.isInterruptionRequested()
+        ):
+            return
+        key, self._pending_cache_key = self._pending_cache_key, None
+        if key is not None:
+            save_cached_grid(grid, key)
+        self._apply_grid(grid, cached=False)
+
+    def _on_failed(self, message, worker=None):
+        if worker is not None and (
+            worker is not self._worker or worker.isInterruptionRequested()
+        ):
+            return
         self.status.setText(f"Calculation failed: {message}")
         QMessageBox.critical(self, PLUGIN_NAME, message)
 
-    def _on_worker_finished(self):
-        worker, self._worker = self._worker, None
-        if worker is not None:
-            worker.deleteLater()
+    def _on_worker_finished(self, worker=None):
+        if worker is not None and worker is not self._worker:
+            return
+        finished_worker, self._worker = self._worker, None
+        if finished_worker is not None:
+            finished_worker.deleteLater()
         self._close_progress()
         self._update_buttons()
 
     def _close_progress(self):
         if self._progress is not None:
+            try:
+                self._progress.canceled.disconnect(self._cancel_calculation)
+            except RuntimeError:
+                pass
             self._progress.close()
             self._progress.deleteLater()
             self._progress = None
@@ -596,7 +693,7 @@ class FukuiDialog(QDialog):
             item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.table.setItem(n_atoms, col_idx, item)
 
-    def _update_status_summary(self, integrals, shape=None):
+    def _update_status_summary(self, integrals, shape=None, *, cached: bool = False):
         parts = []
         if shape is not None:
             parts.append(f"Grid {shape[0]}×{shape[1]}×{shape[2]}")
@@ -604,7 +701,35 @@ class FukuiDialog(QDialog):
         for key in QUANTITY_ORDER:
             if key in integrals:
                 parts.append(f"{labels[key]} = {integrals[key]:.4f}")
-        self.status.setText(" | ".join(parts))
+        text = " | ".join(parts)
+        if cached and text:
+            text += " (cached)"
+        self.status.setText(text)
+
+    def export_cube(self):
+        if self.grid is None:
+            return
+        qty = self.settings["quantity"]
+        if qty not in self.grid.fields:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Gaussian Cube File",
+            os.path.join(self._last_dir, f"fukui_{qty}.cube"),
+            "Gaussian Cube Files (*.cube *.cub);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            write_cube(
+                path,
+                self.wfns["wfn_n"],
+                self.grid,
+                qty,
+                plugin_version=PLUGIN_VERSION,
+            )
+        except OSError as exc:
+            QMessageBox.critical(self, PLUGIN_NAME, f"Could not write cube file: {exc}")
 
     def export_csv(self):
         if self.grid is not None:
@@ -657,7 +782,15 @@ class FukuiDialog(QDialog):
         self._molecule_actors = dict(self._host_actors())
 
     def host_has_redrawn(self):
-        return self._host_actors() != self._molecule_actors
+        if self._host_actors() != self._molecule_actors:
+            return True
+        plotter = self.context.plotter
+        if plotter is None:
+            return False
+        return any(
+            plotter.actors.get(name) is not actor
+            for name, actor in self._overlay_actors.items()
+        )
 
     def is_shown(self):
         current = self.context.current_molecule
@@ -668,6 +801,7 @@ class FukuiDialog(QDialog):
         )
 
     def clear_overlay(self):
+        self._overlay_actors = {}
         plotter = self.context.plotter
         if plotter is None:
             return
@@ -690,6 +824,10 @@ class FukuiDialog(QDialog):
 
         qty = self.settings["quantity"]
         if qty not in self.grid.fields:
+            label = settings.QUANTITIES.get(qty, qty)
+            self.status.setText(
+                f"{label} is not available for the currently loaded wavefunctions."
+            )
             return
         pos_mesh, neg_mesh = isosurface_meshes(
             self.grid,
@@ -709,6 +847,8 @@ class FukuiDialog(QDialog):
                 reset_camera=False,
                 render=False,
             )
+            if "fukui_pos" in plotter.actors:
+                self._overlay_actors["fukui_pos"] = plotter.actors["fukui_pos"]
         if neg_mesh is not None:
             plotter.add_mesh(
                 neg_mesh,
@@ -720,6 +860,8 @@ class FukuiDialog(QDialog):
                 reset_camera=False,
                 render=False,
             )
+            if "fukui_neg" in plotter.actors:
+                self._overlay_actors["fukui_neg"] = plotter.actors["fukui_neg"]
         plotter.render()
 
     def follow_host(self):
@@ -789,16 +931,42 @@ class FukuiDialog(QDialog):
 
     def restore(self, paths, state):
         """Restore saved paths, settings, and condensed Fukui table from a project."""
+        self._stop_worker()
+        for slot in ("wfn_n", "wfn_plus", "wfn_minus"):
+            self.wfns[slot] = None
+            self.paths[slot] = ""
+            optional = slot in self.clear_buttons
+            self.file_labels[slot].setText(
+                "Not loaded" + (" (optional)" if optional else "")
+            )
+            if optional:
+                self.clear_buttons[slot].setEnabled(False)
+        self._invalidate_results()
+
         if isinstance(state.get("settings"), dict):
             self.settings = settings.sanitize(state["settings"])
-            self.spacing_spin.setValue(self.settings["spacing"])
-            self.margin_spin.setValue(self.settings["margin"])
-            self.isovalue_spin.setValue(self.settings["isovalue"])
-            self.opacity_spin.setValue(self.settings["opacity"])
-            self.smooth_check.setChecked(self.settings["smooth"])
-            idx = self.quantity_combo.findData(self.settings["quantity"])
-            if idx >= 0:
-                self.quantity_combo.setCurrentIndex(idx)
+            controls = (
+                self.spacing_spin,
+                self.margin_spin,
+                self.isovalue_spin,
+                self.opacity_spin,
+                self.smooth_check,
+                self.quantity_combo,
+            )
+            for widget in controls:
+                widget.blockSignals(True)
+            try:
+                self.spacing_spin.setValue(self.settings["spacing"])
+                self.margin_spin.setValue(self.settings["margin"])
+                self.isovalue_spin.setValue(self.settings["isovalue"])
+                self.opacity_spin.setValue(self.settings["opacity"])
+                self.smooth_check.setChecked(self.settings["smooth"])
+                idx = self.quantity_combo.findData(self.settings["quantity"])
+                if idx >= 0:
+                    self.quantity_combo.setCurrentIndex(idx)
+            finally:
+                for widget in controls:
+                    widget.blockSignals(False)
             self._refresh_color_buttons()
 
         for slot in ("wfn_n", "wfn_plus", "wfn_minus"):
@@ -814,15 +982,36 @@ class FukuiDialog(QDialog):
         if isinstance(state.get("condensed"), dict) and isinstance(
             state.get("symbols"), list
         ):
-            self._restored_symbols = list(state["symbols"])
-            self._restored_condensed = state["condensed"]
-            self._restored_integrals = state.get("integrals") or {}
-            self._populate_table(
-                self._restored_symbols,
-                self._restored_condensed,
-                self._restored_integrals,
-            )
-            self._update_status_summary(self._restored_integrals)
+            symbols = [str(s) for s in state["symbols"]]
+            n_atoms = len(symbols)
+            valid_condensed = {}
+            for key in QUANTITY_ORDER:
+                vals = state["condensed"].get(key)
+                if isinstance(vals, list) and len(vals) == n_atoms:
+                    try:
+                        valid_condensed[key] = [float(v) for v in vals]
+                    except (TypeError, ValueError):
+                        continue
+            if valid_condensed:
+                self._restored_symbols = symbols
+                self._restored_condensed = valid_condensed
+                raw_integrals = state.get("integrals")
+                self._restored_integrals = (
+                    {
+                        k: float(v)
+                        for k, v in raw_integrals.items()
+                        if k in valid_condensed
+                    }
+                    if isinstance(raw_integrals, dict)
+                    else {}
+                )
+                self._populate_table(
+                    self._restored_symbols,
+                    self._restored_condensed,
+                    self._restored_integrals,
+                )
+                if self._restored_integrals:
+                    self._update_status_summary(self._restored_integrals)
 
         self._update_buttons()
 
@@ -837,6 +1026,7 @@ class FukuiDialog(QDialog):
         super().reject()
 
     def _stop_worker(self):
+        self._pending_cache_key = None
         worker, self._worker = self._worker, None
         if worker is not None:
             for sig in (

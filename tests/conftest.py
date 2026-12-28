@@ -10,10 +10,11 @@ os.environ.setdefault("MOLEDITPY_HEADLESS", "1")
 
 @pytest.fixture(autouse=True)
 def isolated_settings(tmp_path, monkeypatch):
-    """Never read or write the developer's real settings.json."""
-    from fukui_analyzer import settings
+    """Never read or write the developer's real settings.json or disk cache."""
+    from fukui_analyzer import fukui, settings
 
     monkeypatch.setattr(settings, "SETTINGS_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(fukui, "CACHE_DIR", str(tmp_path / "cache"))
 
 
 @pytest.fixture(scope="session")

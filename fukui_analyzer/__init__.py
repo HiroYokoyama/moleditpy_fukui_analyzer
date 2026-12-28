@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "Fukui Function Analyzer"
-PLUGIN_VERSION = "0.0.2"
+PLUGIN_VERSION = "0.0.3"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Fukui function (f+, f-, f0) and dual descriptor (Delta f) analysis from "
@@ -30,7 +30,12 @@ def _open_window(context):
     from .gui import FukuiDialog, discard
 
     window = context.get_window(WINDOW_ID)
-    if window is None or not window.isVisible():
+    try:
+        visible = window is not None and window.isVisible()
+    except RuntimeError:
+        window = None
+        visible = False
+    if not visible:
         old, window = window, FukuiDialog(context, context.get_main_window())
         context.register_window(WINDOW_ID, window)
         if old is not None:
