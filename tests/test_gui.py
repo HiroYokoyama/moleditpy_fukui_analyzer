@@ -377,7 +377,7 @@ def test_restore_stops_worker_and_clears_stale_slots(context, qapp, h2o_triplet_
     window.close()
 
 
-def test_gui_disk_cache_hit_and_cube_export(
+def test_gui_recalculate_and_cube_export(
     context, qapp, h2o_triplet_files, tmp_path, monkeypatch
 ):
     p_n, p_plus, p_minus = h2o_triplet_files
@@ -390,19 +390,18 @@ def test_gui_disk_cache_hit_and_cube_export(
     window.spacing_spin.setValue(0.5)
     window.margin_spin.setValue(2.5)
 
-    # First run computes and saves to disk cache
+    # First run computes
     window.calculate_button.click()
     assert window._worker is not None and window._worker.wait(60000)
     qapp.processEvents()
     assert window.grid is not None
-    assert "(cached)" not in window.status.text()
 
-    # Second run hits disk cache synchronously without launching a worker
+    # No disk cache: a second run recomputes in a worker
     window.grid = None
     window.calculate_button.click()
-    assert window._worker is None
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
     assert window.grid is not None
-    assert "(cached)" in window.status.text()
 
     # Export Cube button writes valid .cube file
     cube_out = tmp_path / "exported_dual.cube"

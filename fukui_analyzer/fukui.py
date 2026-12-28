@@ -7,9 +7,7 @@ All numerical grids and integrals are in atomic units (bohr, electrons / bohr^3)
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
-import json
 import logging
 import math
 import ntpath
@@ -23,10 +21,6 @@ from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, Wavefunction
 
 _LOG = logging.getLogger(__name__)
 
-#: Default on-disk cache directory for computed FukuiGrid results.
-CACHE_DIR = os.path.join(
-    os.path.expanduser("~"), ".moleditpy", "fukui_analyzer", "cache"
-)
 
 _SYMBOL_TO_ATOMIC_NUMBER = {sym: idx for idx, sym in enumerate(_ELEMENTS) if sym} | {
     "D": 1,
@@ -134,6 +128,17 @@ def validate_wavefunctions(
         if list(other.symbols) != list(wfn_n.symbols):
             raise GeometryMismatchError(
                 f"{label} wavefunction atom symbols do not match N."
+            )
+        if not np.allclose(other.charges, wfn_n.charges, atol=1e-3):
+            raise GeometryMismatchError(
+                f"{label} wavefunction nuclear charges do not match N."
+            )
+        expected = 1.0 if label == "N+1" else -1.0
+        electron_diff = other.all_electrons - wfn_n.all_electrons
+        if abs(electron_diff - expected) > 0.25:
+            raise ValueError(
+                f"{label} wavefunction has {electron_diff:+.2f} electrons "
+                f"relative to N, expected {expected:+.0f}."
             )
         diff = np.linalg.norm(other.coords - wfn_n.coords, axis=1)
         max_diff = float(diff.max(initial=0.0))
@@ -506,141 +511,6 @@ def format_condensed_csv(
             sum_row.append(f"{float(sum(condensed[q])):.6f}")
         writer.writerow(sum_row)
     return buf.getvalue()
-
-
-def cache_key(
-    paths: dict[str, str],
-    spacing: float,
-    margin: float,
-    plugin_version: str = "",
-) -> str:
-    """Compute a SHA-256 cache key from wavefunction file contents and grid settings."""
-    digest = hashlib.sha256()
-    digest.update(f"v:{plugin_version}\0".encode())
-    digest.update(f"spacing:{float(spacing):.10g}\0".encode())
-    digest.update(f"margin:{float(margin):.10g}\0".encode())
-    for slot in ("wfn_n", "wfn_plus", "wfn_minus"):
-        digest.update(f"slot:{slot}\0".encode())
-        path = paths.get(slot) or ""
-        if path:
-            digest.update(b"present\0")
-            with open(path, "rb") as handle:
-                while True:
-                    chunk = handle.read(65536)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-        else:
-            digest.update(b"absent\0")
-    return digest.hexdigest()
-
-
-def save_cached_grid(
-    grid: FukuiGrid,
-    key: str,
-    cache_dir: str | None = None,
-) -> str | None:
-    """Save *grid* to ``<cache_dir>/<key>.npz`` atomically. Returns path or None."""
-    target_dir = cache_dir or CACHE_DIR
-    final_path = os.path.join(target_dir, f"{key}.npz")
-    tmp_path = os.path.join(target_dir, f"{key}.{os.getpid()}.tmp")
-    quantities = grid.available_quantities
-    meta = {
-        "symbols": list(grid.symbols),
-        "shape": list(grid.shape),
-        "quantities": quantities,
-        "integrals": {k: float(grid.integrals[k]) for k in quantities},
-        "electrons_n": float(grid.electrons_n),
-        "electrons_plus": (
-            None if grid.electrons_plus is None else float(grid.electrons_plus)
-        ),
-        "electrons_minus": (
-            None if grid.electrons_minus is None else float(grid.electrons_minus)
-        ),
-    }
-    arrays: dict[str, np.ndarray] = {
-        "meta": np.array(json.dumps(meta)),
-        "coords": np.asarray(grid.coords, dtype=float),
-        "origin": np.asarray(grid.origin, dtype=float),
-        "spacing": np.asarray(grid.spacing, dtype=float),
-    }
-    for q in quantities:
-        arrays[f"field_{q}"] = np.asarray(grid.fields[q], dtype=float)
-        arrays[f"condensed_{q}"] = np.asarray(grid.condensed[q], dtype=float)
-
-    try:
-        os.makedirs(target_dir, exist_ok=True)
-        with open(tmp_path, "wb") as handle:
-            np.savez_compressed(handle, **arrays)
-        os.replace(tmp_path, final_path)
-    except OSError as exc:
-        _LOG.warning("Fukui Function Analyzer: caching grid failed: %s", exc)
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        return None
-    return final_path
-
-
-def load_cached_grid(
-    key: str,
-    cache_dir: str | None = None,
-) -> FukuiGrid | None:
-    """Load a cached ``FukuiGrid`` for *key*, or return None if absent/invalid."""
-    path = os.path.join(cache_dir or CACHE_DIR, f"{key}.npz")
-    if not os.path.isfile(path):
-        return None
-    try:
-        with np.load(path, allow_pickle=False) as data:
-            meta = json.loads(str(data["meta"].item()))
-            symbols = [str(s) for s in meta["symbols"]]
-            shape = tuple(int(v) for v in meta["shape"])
-            if len(shape) != 3:
-                return None
-            coords = np.array(data["coords"], dtype=float)
-            origin = np.array(data["origin"], dtype=float)
-            spacing = np.array(data["spacing"], dtype=float)
-            quantities = [q for q in meta["quantities"] if q in QUANTITY_ORDER]
-            if not quantities:
-                return None
-            fields: dict[str, np.ndarray] = {}
-            condensed: dict[str, np.ndarray] = {}
-            integrals: dict[str, float] = {}
-            for q in quantities:
-                field_arr = np.array(data[f"field_{q}"], dtype=float)
-                cond_arr = np.array(data[f"condensed_{q}"], dtype=float)
-                if field_arr.shape != shape or cond_arr.shape != (len(symbols),):
-                    return None
-                fields[q] = field_arr
-                condensed[q] = cond_arr
-                integrals[q] = float(meta["integrals"][q])
-            return FukuiGrid(
-                symbols=symbols,
-                coords=coords,
-                origin=origin,
-                spacing=spacing,
-                shape=shape,
-                fields=fields,
-                integrals=integrals,
-                condensed=condensed,
-                electrons_n=float(meta["electrons_n"]),
-                electrons_plus=(
-                    None
-                    if meta.get("electrons_plus") is None
-                    else float(meta["electrons_plus"])
-                ),
-                electrons_minus=(
-                    None
-                    if meta.get("electrons_minus") is None
-                    else float(meta["electrons_minus"])
-                ),
-            )
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        _LOG.warning(
-            "Fukui Function Analyzer: ignoring unreadable cache %s: %s", path, exc
-        )
-        return None
 
 
 def write_cube(
