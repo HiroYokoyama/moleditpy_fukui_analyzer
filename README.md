@@ -27,7 +27,7 @@ wavefunction files (`.wfn` or `.wfx`).
   fuzzy atomic partitioning, with CSV export
 - Dual-sign 3D PyVista isosurfaces overlaid directly on the MoleditPy 3D view, with customizable
   isovalue, positive/negative colors, smoothing, and opacity
-- Geometry verification between N, N+1, and N−1 wavefunctions (within 0.02 bohr)
+- Geometry verification between N, N+1, and N−1 wavefunctions (within 0.005 bohr)
 - Background multi-threaded calculation with progress and cancellation
 - Project save/restore and host 3D redraw tracking
 

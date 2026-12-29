@@ -6,6 +6,8 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MOLEDITPY_HEADLESS", "1")
+os.environ["PYTEST_QT_API"] = "pyside6"
+os.environ["QT_API"] = "pyside6"
 
 
 @pytest.fixture(autouse=True)

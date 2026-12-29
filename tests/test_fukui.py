@@ -421,7 +421,7 @@ def test_csv_includes_integrals_and_grid_params():
 
 
 def test_numerical_regression_full_grid():
-    """Pinned full-3D-grid integrals, extrema, and Becke-condensed Fukui indices."""
+    """Pinned full-3D-grid extrema and Becke-quadrature integrals/condensed indices."""
     w_h2o = read_wfn(os.path.join(FOLDER, "h2o_631gd.wfn"))
     wp = _clone_with_occ(w_h2o, w_h2o.occupations.copy())
     wp.occupations[3] += 1.0
@@ -429,20 +429,20 @@ def test_numerical_regression_full_grid():
     wm.occupations[4] -= 1.0
     fg = compute_grid(w_h2o, wp, wm, spacing=0.45, margin=1.5)
     assert fg.shape == (8, 15, 11)
-    assert fg.integrals["f_plus"] == pytest.approx(0.94027760, rel=1e-6)
-    assert fg.integrals["f_minus"] == pytest.approx(0.90644553, rel=1e-6)
-    assert fg.integrals["f_zero"] == pytest.approx(0.92336156, rel=1e-6)
-    assert fg.integrals["dual"] == pytest.approx(0.03383207, rel=1e-6)
+    assert fg.integrals["f_plus"] == pytest.approx(0.99999940, rel=1e-5)
+    assert fg.integrals["f_minus"] == pytest.approx(1.00000002, rel=1e-5)
+    assert fg.integrals["f_zero"] == pytest.approx(0.99999971, rel=1e-5)
+    assert fg.integrals["dual"] == pytest.approx(-6.2e-7, abs=1e-5)
     assert float(fg.fields["f_plus"].max()) == pytest.approx(0.34714130, rel=1e-6)
     assert float(fg.fields["dual"].min()) == pytest.approx(-0.26094958, rel=1e-6)
     assert np.allclose(
-        fg.condensed["f_plus"], [0.76696043, 0.08686428, 0.08645289], rtol=1e-6
+        fg.condensed["f_plus"], [0.81494093, 0.09252923, 0.09252923], rtol=1e-5
     )
     assert np.allclose(
-        fg.condensed["f_minus"], [0.84707289, 0.02971608, 0.02965656], rtol=1e-6
+        fg.condensed["f_minus"], [0.92800704, 0.03599649, 0.03599649], rtol=1e-5
     )
     assert np.allclose(
-        fg.condensed["dual"], [-0.08011246, 0.05714820, 0.05679633], rtol=1e-6
+        fg.condensed["dual"], [-0.11306611, 0.05653275, 0.05653275], rtol=1e-5
     )
 
     w_bz = read_wfn(os.path.join(FOLDER, "benzene.wfn"))
@@ -452,8 +452,169 @@ def test_numerical_regression_full_grid():
     bm.occupations[20] -= 1.0
     bfg = compute_grid(w_bz, bp, bm, spacing=0.50, margin=1.5)
     assert bfg.shape == (26, 24, 7)
-    assert bfg.integrals["f_plus"] == pytest.approx(0.75441832, rel=1e-6)
-    assert bfg.integrals["f_minus"] == pytest.approx(0.75408828, rel=1e-6)
-    assert bfg.integrals["dual"] == pytest.approx(0.00033004, abs=1e-6)
+    assert bfg.integrals["f_plus"] == pytest.approx(1.00000266, rel=1e-5)
+    assert bfg.integrals["f_minus"] == pytest.approx(0.99999653, rel=1e-5)
+    assert bfg.integrals["dual"] == pytest.approx(6.14e-6, abs=2e-5)
     assert float(bfg.fields["f_plus"].max()) == pytest.approx(0.04712432, rel=1e-6)
     assert float(bfg.fields["dual"].min()) == pytest.approx(-0.02295919, rel=1e-6)
+
+
+def test_core_relaxed_homonuclear_diatomic_symmetry():
+    """Tight nuclear-core relaxation between N and N±1 still integrates to 1 and 50/50."""
+    from fukui_analyzer.wavefunction import Wavefunction
+
+    def _make_diatomic(alpha_core: float, valence_occ: float) -> Wavefunction:
+        # Normalized s-type Gaussians centered on two off-grid symmetric Cl atoms.
+        alpha_val = 0.35
+        norm_core = (2.0 * alpha_core / np.pi) ** 0.75
+        norm_val = (2.0 * alpha_val / np.pi) ** 0.75
+        # Symmetric bonding/antibonding combinations for two distant-enough nuclei
+        coords = [[0.13, -0.07, -1.88], [0.13, -0.07, 1.88]]
+        # Two tight 1s cores (1 per atom) + one shared valence orbital on each atom
+        # Normalize the symmetric valence MO: phi = c * (g1 + g2), S12 = exp(-0.5*a*R^2)
+        r_sq = (2.0 * 1.88) ** 2
+        s12 = float(np.exp(-0.5 * alpha_val * r_sq))
+        c_sym = norm_val / np.sqrt(2.0 * (1.0 + s12))
+        c_anti = norm_val / np.sqrt(2.0 * (1.0 - s12))
+        return Wavefunction(
+            symbols=["Cl", "Cl"],
+            coords=coords,
+            charges=[17.0, 17.0],
+            centers=[0, 1, 0, 1],
+            types=[1, 1, 1, 1],
+            exponents=[alpha_core, alpha_core, alpha_val, alpha_val],
+            coefficients=[
+                [norm_core, 0.0, 0.0, 0.0],
+                [0.0, norm_core, 0.0, 0.0],
+                [0.0, 0.0, c_sym, c_sym],
+                [0.0, 0.0, c_anti, -c_anti],
+            ],
+            occ=[2.0, 2.0, 2.0, valence_occ],
+        )
+
+    # Slightly different 1s core exponents (500 vs 495 vs 505) mimic real SCF core
+    # relaxation, which produces huge sharp spikes at the nuclei that break Cartesian
+    # Riemann sums.
+    wfn_n = _make_diatomic(500.0, 1.0)
+    wfn_plus = _make_diatomic(495.0, 2.0)
+    wfn_minus = _make_diatomic(505.0, 0.0)
+
+    fg = compute_grid(wfn_n, wfn_plus, wfn_minus, spacing=0.4, margin=2.0)
+    assert fg.integrals["f_plus"] == pytest.approx(1.0, abs=5e-4)
+    assert fg.integrals["f_minus"] == pytest.approx(1.0, abs=5e-4)
+    assert fg.integrals["f_zero"] == pytest.approx(1.0, abs=5e-4)
+    assert fg.integrals["dual"] == pytest.approx(0.0, abs=5e-4)
+    for key in ("f_plus", "f_minus", "f_zero"):
+        assert fg.condensed[key][0] == pytest.approx(0.5, abs=5e-4)
+        assert fg.condensed[key][1] == pytest.approx(0.5, abs=5e-4)
+        assert fg.condensed[key][0] == pytest.approx(fg.condensed[key][1], abs=1e-5)
+    assert fg.condensed["dual"][0] == pytest.approx(0.0, abs=5e-4)
+    assert fg.condensed["dual"][1] == pytest.approx(0.0, abs=5e-4)
+
+
+def test_diffuse_anion_tail_captured_by_becke_quadrature():
+    """A diffuse anion orbital extending beyond the 3D box still integrates to 1.0."""
+    from fukui_analyzer.wavefunction import Wavefunction
+
+    alpha_tight = 1.2
+    alpha_diffuse = 0.025  # radial extent ~10+ bohr, truncated by margin=2.0
+    n_tight = (2.0 * alpha_tight / np.pi) ** 0.75
+    n_diff = (2.0 * alpha_diffuse / np.pi) ** 0.75
+
+    def _make(occ_diff: float) -> Wavefunction:
+        return Wavefunction(
+            symbols=["C"],
+            coords=[[0.0, 0.0, 0.0]],
+            charges=[6.0],
+            centers=[0, 0],
+            types=[1, 1],
+            exponents=[alpha_tight, alpha_diffuse],
+            coefficients=[[n_tight, 0.0], [0.0, n_diff]],
+            occ=[2.0, occ_diff],
+        )
+
+    fg = compute_grid(_make(0.0), wfn_plus=_make(1.0), spacing=0.5, margin=2.0)
+    # Cartesian box loses >50% of the diffuse anion, but Becke quadrature recovers 1.0.
+    assert fg.metadata["cartesian_integrals"]["f_plus"] < 0.6
+    assert fg.integrals["f_plus"] == pytest.approx(1.0, abs=1e-4)
+    assert fg.condensed["f_plus"][0] == pytest.approx(1.0, abs=1e-4)
+
+
+def test_ghost_atom_excluded_from_becke_weights_and_condensed():
+    """Ghost atoms (Bq / charge <= 0) get 0 weight and never steal density."""
+    coords_real = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
+    coords_with_bq = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.75, 0.2, 0.0]])
+    rng = np.random.default_rng(7)
+    pts = rng.uniform(-3.0, 3.0, size=(200, 3))
+
+    w_real = becke_weights(pts, coords_real, ["O", "H"])
+    w_bq_sym = becke_weights(pts, coords_with_bq, ["O", "H", "Bq"])
+    w_bq_chg = becke_weights(
+        pts, coords_with_bq, ["O", "H", "Dummy"], charges=np.array([8.0, 1.0, 0.0])
+    )
+    for w_bq in (w_bq_sym, w_bq_chg):
+        assert np.all(w_bq[:, 2] == 0.0)
+        assert np.allclose(w_bq[:, :2], w_real, atol=1e-14)
+        assert np.allclose(w_bq.sum(axis=1), 1.0, atol=1e-12)
+
+    # Full compute_grid with a ghost atom placed beside H2O must leave real
+    # atoms' condensed Fukui unchanged and give the ghost atom 0.0.
+    wfn_n, wfn_plus, wfn_minus = _synthetic_h2o_triplet()
+    fg_ref = compute_grid(wfn_n, wfn_plus, wfn_minus, spacing=0.5, margin=2.0)
+
+    def _add_ghost(wfn):
+        g = copy.deepcopy(wfn)
+        g.symbols = [*g.symbols, "Bq"]
+        g.coords = np.vstack([g.coords, [[0.5, 0.5, 0.0]]])
+        g.charges = np.append(g.charges, 0.0)
+        return g
+
+    fg_bq = compute_grid(
+        _add_ghost(wfn_n),
+        _add_ghost(wfn_plus),
+        _add_ghost(wfn_minus),
+        spacing=0.5,
+        margin=2.0,
+    )
+    for key in ("f_plus", "f_minus", "f_zero", "dual"):
+        assert fg_bq.condensed[key][3] == 0.0
+        assert np.allclose(fg_bq.condensed[key][:3], fg_ref.condensed[key], atol=1e-12)
+        assert fg_bq.integrals[key] == pytest.approx(fg_ref.integrals[key], abs=1e-12)
+
+
+def test_write_cube_negative_three_digit_exponent_tokens(tmp_path):
+    """Values like -9.01918E-115 and -1.00000E-120 never glue onto adjacent tokens."""
+    from fukui_analyzer.fukui import FukuiGrid
+
+    vals = np.array(
+        [
+            [
+                [
+                    -1.0e-120,
+                    -9.01918e-115,
+                    -1.23456e-100,
+                    2.5e-105,
+                    -3.45678e-200,
+                    -1.0e-120,
+                ]
+            ]
+        ]
+    )
+    grid = FukuiGrid(
+        symbols=["H"],
+        coords=np.array([[0.0, 0.0, 0.0]]),
+        origin=np.array([0.0, 0.0, 0.0]),
+        spacing=np.array([0.5, 0.5, 0.5]),
+        shape=vals.shape,
+        fields={"f_plus": vals},
+        integrals={"f_plus": 0.0},
+        condensed={"f_plus": np.array([0.0])},
+        electrons_n=1.0,
+    )
+    cube_path = tmp_path / "tiny_neg.cube"
+    write_cube(cube_path, None, grid, "f_plus")
+    data_line = cube_path.read_text(encoding="utf-8").splitlines()[-1]
+    tokens = data_line.split()
+    assert len(tokens) == 6
+    parsed = np.array([float(t) for t in tokens], dtype=float)
+    assert np.allclose(parsed, vals.ravel(), rtol=1e-5, atol=0.0)

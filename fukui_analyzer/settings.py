@@ -44,7 +44,7 @@ LIMITS = {
 
 #: Decimal places shown by the GUI spin boxes; sanitize rounds to these so
 #: the stored value never differs from the displayed one.
-DECIMALS = {"spacing": 2, "margin": 1, "isovalue": 4, "opacity": 2}
+DECIMALS = {"spacing": 2, "margin": 1, "isovalue": 5, "opacity": 2}
 
 CHOICES = {
     "quantity": QUANTITIES,
@@ -74,8 +74,7 @@ def sanitize(data):
         ):
             low, high = LIMITS[key]
             clamped = min(max(value, low), high)
-            # Rounding can push a limit back out of range (the isovalue
-            # lower limit 1e-5 rounds to 0.0 at 4 decimals), so clamp again.
+            # Rounding can push a limit back out of range, so clamp again.
             rounded = round(clamped, DECIMALS[key])
             out[key] = type(default)(min(max(rounded, low), high))
     return out
