@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import threading
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor
@@ -80,16 +81,21 @@ def build_molecule(wfn):
     conformer = Chem.Conformer(len(wfn.symbols))
     table = Chem.GetPeriodicTable()
     isotopes = {"D": 2, "T": 3}
+    charges = getattr(wfn, "charges", ())
     for index, (symbol, xyz) in enumerate(
         zip(wfn.symbols, wfn.coords * BOHR_TO_ANGSTROM)
     ):
-        sym = str(symbol).strip()
-        iso = isotopes.get(sym.upper())
-        lookup = "H" if iso is not None else sym
-        try:
-            number = table.GetAtomicNumber(lookup)
-        except RuntimeError:
+        if index < len(charges) and float(charges[index]) <= 0.0:
             number = 0
+            iso = None
+        else:
+            sym = str(symbol).strip()
+            iso = isotopes.get(sym.upper())
+            lookup = "H" if iso is not None else sym
+            try:
+                number = table.GetAtomicNumber(lookup)
+            except RuntimeError:
+                number = 0
         atom = Chem.Atom(number)
         if iso is not None:
             atom.SetIsotope(iso)
@@ -174,6 +180,11 @@ class FukuiWorker(QThread):
         self._margin = margin
         self.spacing = spacing
         self.margin = margin
+        self._cancelled = threading.Event()
+
+    def requestInterruption(self):
+        self._cancelled.set()
+        super().requestInterruption()
 
     def run(self):
         wfns = [w for w in (self._wfn_n, self._wfn_plus, self._wfn_minus) if w]
@@ -202,8 +213,14 @@ class FukuiWorker(QThread):
         self.succeeded.emit(grid)
 
     def _check(self):
-        if self.isInterruptionRequested():
+        if self._cancelled.is_set():
             raise CalculationCancelled
+        try:
+            if self.isInterruptionRequested():
+                self._cancelled.set()
+                raise CalculationCancelled
+        except RuntimeError as exc:
+            raise CalculationCancelled from exc
 
     def _report(self, stage, fraction):
         self.progress.emit(stage, int(100 * fraction))
@@ -227,10 +244,11 @@ class FukuiDialog(QDialog):
         self._molecule = None
         self._molecule_actors = {}
         self._overlay_actors = {}
-        self._moved = None
+        self._moved = False
         self._last_dir = ""
         self._result_params = None  # (spacing, margin) the shown results used
         self._host_other = False  # host shows another molecule; export blocked
+        self._exporting = False
 
         self.settings = settings.load_settings()
         self._saved_settings = dict(self.settings)
@@ -412,6 +430,10 @@ class FukuiDialog(QDialog):
                 "Grid spacing/margin changed; shown results are stale. "
                 "Recalculate to export."
             )
+        elif self._moved:
+            self.status.setText(
+                "The atoms moved from the wavefunction geometry; overlay hidden."
+            )
         elif self.grid is not None:
             self._update_status_summary(self.grid.integrals, self.grid.shape)
         elif self._restored_condensed is not None:
@@ -515,7 +537,7 @@ class FukuiDialog(QDialog):
         self._restored_integrals = None
         self._restored_symbols = None
         self._result_params = None
-        self._moved = None
+        self._moved = False
         self.table.setRowCount(0)
         try:
             self.clear_overlay()
@@ -548,6 +570,10 @@ class FukuiDialog(QDialog):
             for opt, label in (("wfn_plus", "N+1"), ("wfn_minus", "N−1")):
                 other = self.wfns[opt]
                 if other is None:
+                    if self.paths[opt]:
+                        self.paths[opt] = ""
+                        self.file_labels[opt].setText("Not loaded (optional)")
+                        self.clear_buttons[opt].setEnabled(False)
                     continue
                 try:
                     validate_wavefunctions(
@@ -622,14 +648,15 @@ class FukuiDialog(QDialog):
                 finally:
                     self.opening = False
             self._molecule = mol
-            self._moved = None
+            self._moved = False
             self._host_other = False
             self.note_molecule_actors()
             self.timer.start()
         except Exception as exc:  # noqa: BLE001
             self._molecule = None
             self._molecule_actors = {}
-            self._moved = None
+            self._moved = False
+            self._host_other = False
             self.timer.stop()
             _LOG.warning(
                 "Fukui Function Analyzer: loading molecule into 3D view failed: %s", exc
@@ -723,14 +750,12 @@ class FukuiDialog(QDialog):
     def _apply_grid(self, grid: FukuiGrid, params=None):
         self.grid = grid
         current = self.context.current_molecule
-        if (
-            self._molecule is not None
-            and current is not None
-            and not same_atoms(self._molecule, current)
-        ):
-            self._host_other = True
-        else:
-            self._host_other = False
+        self._host_other = self._molecule is not None and (
+            current is None or not same_atoms(self._molecule, current)
+        )
+        self._moved = (
+            self._molecule is not None and not self._host_other and not self.is_shown()
+        )
         self._result_params = params or (
             self.settings["spacing"],
             self.settings["margin"],
@@ -750,10 +775,7 @@ class FukuiDialog(QDialog):
                 self.quantity_combo.blockSignals(False)
 
         self._populate_table(grid.symbols, grid.condensed)
-        if self._host_other:
-            self._restore_current_status()
-        else:
-            self._update_status_summary(grid.integrals, grid.shape)
+        self._restore_current_status()
         self.draw()
         self._update_buttons()
         self.context.mark_project_modified()
@@ -796,14 +818,17 @@ class FukuiDialog(QDialog):
         self._update_buttons()
 
     def _close_progress(self):
-        if self._progress is not None:
+        progress, self._progress = self._progress, None
+        if progress is not None:
             try:
-                self._progress.canceled.disconnect(self._cancel_calculation)
+                progress.canceled.disconnect(self._cancel_calculation)
             except RuntimeError:
                 pass
-            self._progress.close()
-            self._progress.deleteLater()
-            self._progress = None
+            try:
+                progress.close()
+                progress.deleteLater()
+            except RuntimeError:
+                pass
 
     # -- table & CSV export -----------------------------------------------
 
@@ -848,6 +873,8 @@ class FukuiDialog(QDialog):
         self.status.setText(" | ".join(parts))
 
     def export_cube(self):
+        if self._exporting:
+            return
         if self._worker is not None:
             self.status.setText(
                 "Export blocked: a calculation is running. "
@@ -864,26 +891,46 @@ class FukuiDialog(QDialog):
         qty = self.settings["quantity"]
         if qty not in self.grid.fields:
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Gaussian Cube File",
-            os.path.join(self._last_dir, f"fukui_{qty}.cube"),
-            "Gaussian Cube Files (*.cube *.cub);;All Files (*)",
-        )
-        if not path:
-            return
+        grid = self.grid
+        wfn_n = self.wfns["wfn_n"]
+        self._exporting = True
         try:
-            write_cube(
-                path,
-                self.wfns["wfn_n"],
-                self.grid,
-                qty,
-                plugin_version=PLUGIN_VERSION,
+            path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export Gaussian Cube File",
+                os.path.join(self._last_dir, f"fukui_{qty}.cube"),
+                "Gaussian Cube Files (*.cube *.cub);;All Files (*)",
             )
-        except OSError as exc:
-            QMessageBox.critical(self, PLUGIN_NAME, f"Could not write cube file: {exc}")
+            if not path:
+                return
+            if (
+                self._worker is not None
+                or self._export_blocked()
+                or self.grid is not grid
+                or qty not in grid.fields
+            ):
+                self.status.setText(
+                    "Export cancelled: results changed while the file dialog was open."
+                )
+                return
+            try:
+                write_cube(
+                    path,
+                    wfn_n,
+                    grid,
+                    qty,
+                    plugin_version=PLUGIN_VERSION,
+                )
+            except OSError as exc:
+                QMessageBox.critical(
+                    self, PLUGIN_NAME, f"Could not write cube file: {exc}"
+                )
+        finally:
+            self._exporting = False
 
     def export_csv(self):
+        if self._exporting:
+            return
         if self._worker is not None:
             self.status.setText(
                 "Export blocked: a calculation is running. "
@@ -909,28 +956,47 @@ class FukuiDialog(QDialog):
         else:
             return
 
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Condensed Fukui Indices",
-            os.path.join(self._last_dir, "fukui_condensed.csv"),
-            "CSV Files (*.csv);;All Files (*)",
-        )
-        if not path:
-            return
-        text = format_condensed_csv(
-            symbols,
-            condensed,
-            integrals,
-            plugin_version=PLUGIN_VERSION,
-            paths=self.paths,
-            spacing=self._result_params[0] if self._result_params else None,
-            margin=self._result_params[1] if self._result_params else None,
-        )
+        grid = self.grid
+        restored = self._restored_condensed
+        result_params = self._result_params
+        paths_snapshot = dict(self.paths)
+        self._exporting = True
         try:
-            with open(path, "w", encoding="utf-8", newline="") as handle:
-                handle.write(text)
-        except OSError as exc:
-            QMessageBox.critical(self, PLUGIN_NAME, f"Could not write CSV: {exc}")
+            path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export Condensed Fukui Indices",
+                os.path.join(self._last_dir, "fukui_condensed.csv"),
+                "CSV Files (*.csv);;All Files (*)",
+            )
+            if not path:
+                return
+            if (
+                self._worker is not None
+                or self._export_blocked()
+                or self.grid is not grid
+                or self._restored_condensed is not restored
+                or self._result_params != result_params
+            ):
+                self.status.setText(
+                    "Export cancelled: results changed while the file dialog was open."
+                )
+                return
+            text = format_condensed_csv(
+                symbols,
+                condensed,
+                integrals,
+                plugin_version=PLUGIN_VERSION,
+                paths=paths_snapshot,
+                spacing=result_params[0] if result_params else None,
+                margin=result_params[1] if result_params else None,
+            )
+            try:
+                with open(path, "w", encoding="utf-8", newline="") as handle:
+                    handle.write(text)
+            except OSError as exc:
+                QMessageBox.critical(self, PLUGIN_NAME, f"Could not write CSV: {exc}")
+        finally:
+            self._exporting = False
 
     # -- 3D view & host redraw tracking -----------------------------------
 
@@ -986,9 +1052,13 @@ class FukuiDialog(QDialog):
         self.clear_overlay()
         if not self.is_shown():
             return
-        if self._moved is not None:
-            self.status.setText(self._moved)
-            self._moved = None
+        if self._moved or self._host_other:
+            was_other = self._host_other
+            self._moved = False
+            self._host_other = False
+            if was_other:
+                self._update_buttons()
+            self._restore_current_status()
         self.note_molecule_actors()
 
         qty = self.settings["quantity"]
@@ -1036,34 +1106,34 @@ class FukuiDialog(QDialog):
     def follow_host(self):
         """Restore the 3D isosurface overlay if the host redrew the molecule."""
         try:
+            if self.context.plotter is None or self._molecule is None:
+                return
             redrawn = self.host_has_redrawn()
             shown = self.is_shown()
-            if self.context.plotter is None or (
-                not redrawn and shown == (self._moved is None)
-            ):
-                return
             if shown:
+                if not redrawn and not self._moved and not self._host_other:
+                    return
                 was_other = self._host_other
-                if self._host_other:
-                    self._host_other = False
+                was_moved = self._moved
+                self._host_other = False
+                self._moved = False
+                if was_other:
                     self._update_buttons()
-                if self._moved is not None:
-                    self.status.setText(self._moved)
-                    self._moved = None
-                elif was_other:
+                if was_other or was_moved:
                     self._restore_current_status()
                 self.note_molecule_actors()
                 if self.grid is not None:
                     self.draw()
                 return
             current = self.context.current_molecule
-            if (
-                self._molecule is not None
-                and current is not None
-                and same_atoms(self._molecule, current)
-            ):
-                if self._moved is None:
-                    self._moved = self.status.text()
+            if current is not None and same_atoms(self._molecule, current):
+                if not redrawn and self._moved and not self._host_other:
+                    return
+                was_other = self._host_other
+                self._host_other = False
+                self._moved = True
+                if was_other:
+                    self._update_buttons()
                 self.status.setText(
                     "The atoms moved from the wavefunction geometry; overlay hidden."
                 )
@@ -1078,7 +1148,7 @@ class FukuiDialog(QDialog):
             if not self._host_other:
                 self._host_other = True
                 self._molecule_actors = {}
-                self._moved = None
+                self._moved = False
                 self.clear_overlay()
                 self._update_buttons()
                 self.status.setText(

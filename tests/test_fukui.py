@@ -618,3 +618,163 @@ def test_write_cube_negative_three_digit_exponent_tokens(tmp_path):
     assert len(tokens) == 6
     parsed = np.array([float(t) for t in tokens], dtype=float)
     assert np.allclose(parsed, vals.ravel(), rtol=1e-5, atol=0.0)
+
+
+def test_bragg_slater_radii_cover_all_elements_and_f_block_condensation():
+    """All Z=1..118 elements have Bragg-Slater radii and match Slater (1964) f-block partitioning."""
+    from fukui_analyzer.fukui import (
+        _BRAGG_SLATER_ANGSTROM,
+        _integrate_becke_condensed,
+    )
+    from fukui_analyzer.wavefunction import _ELEMENTS, Wavefunction
+
+    for sym in _ELEMENTS[1:]:
+        assert sym in _BRAGG_SLATER_ANGSTROM, f"Missing Bragg-Slater radius for {sym}"
+        assert _BRAGG_SLATER_ANGSTROM[sym] > 0.0
+
+    # Key Slater (1964) J. Chem. Phys. 41, 3199 values
+    assert _BRAGG_SLATER_ANGSTROM["Ce"] == 1.85
+    assert _BRAGG_SLATER_ANGSTROM["Eu"] == 1.85
+    assert _BRAGG_SLATER_ANGSTROM["Gd"] == 1.80
+    assert _BRAGG_SLATER_ANGSTROM["Lu"] == 1.75
+    assert _BRAGG_SLATER_ANGSTROM["Po"] == 1.90
+    assert _BRAGG_SLATER_ANGSTROM["Ra"] == 2.15
+    assert _BRAGG_SLATER_ANGSTROM["Ac"] == 1.95
+    assert _BRAGG_SLATER_ANGSTROM["Th"] == 1.80
+    assert _BRAGG_SLATER_ANGSTROM["U"] == 1.75
+
+    # Verify condensed f+ on shared symmetric s-bonding MO matches Slater (1964) radii
+    cases = [
+        ("U", "Cl", 4.7, 92.0, 17.0, 0.5508),
+        ("U", "O", 3.3, 92.0, 8.0, 0.6572),
+        ("Gd", "O", 4.3, 64.0, 8.0, 0.6063),
+        ("Eu", "N", 4.5, 63.0, 7.0, 0.5967),
+    ]
+    alpha = 0.25
+    norm = (2.0 * alpha / np.pi) ** 0.75
+    for m_sym, l_sym, r_bohr, z_m, z_l, expected_metal_fp in cases:
+        s12 = float(np.exp(-0.5 * alpha * r_bohr**2))
+        c_sym = norm / np.sqrt(2.0 * (1.0 + s12))
+        coords = [[0.0, 0.0, 0.0], [r_bohr, 0.0, 0.0]]
+        w_n = Wavefunction(
+            symbols=[m_sym, l_sym],
+            coords=coords,
+            charges=[z_m, z_l],
+            centers=[0, 1],
+            types=[1, 1],
+            exponents=[alpha, alpha],
+            coefficients=[[c_sym, c_sym]],
+            occ=[1.0],
+        )
+        w_p = Wavefunction(
+            symbols=[m_sym, l_sym],
+            coords=coords,
+            charges=[z_m, z_l],
+            centers=[0, 1],
+            types=[1, 1],
+            exponents=[alpha, alpha],
+            coefficients=[[c_sym, c_sym]],
+            occ=[2.0],
+        )
+        cond, ints = _integrate_becke_condensed(w_n, w_p, None, max_workers=1)
+        assert ints["f_plus"] == pytest.approx(1.0, abs=1e-4)
+        assert cond["f_plus"][0] == pytest.approx(expected_metal_fp, abs=1e-3)
+
+
+def test_becke_active_atoms_with_ghost_symbols_preserved():
+    """Active atoms (charge > 0) with symbols in _GHOST_SYMBOLS keep valid Becke weights."""
+    from fukui_analyzer.fukui import _integrate_becke_condensed
+    from fukui_analyzer.wavefunction import Wavefunction
+
+    pts = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
+    coords = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
+
+    w_ox = becke_weights(
+        pts, coords, ["O", "X", "Bq"], charges=np.array([8.0, 1.0, 0.0])
+    )
+    assert np.allclose(w_ox[:, 2], 0.0)
+    assert w_ox[0, 0] == pytest.approx(1.0, abs=1e-12)
+    assert w_ox[1, 1] == pytest.approx(1.0, abs=1e-12)
+    assert np.allclose(w_ox.sum(axis=1), 1.0, atol=1e-12)
+
+    w_xgh = becke_weights(
+        pts, coords, ["X", "Gh", "Bq"], charges=np.array([1.0, 1.0, 0.0])
+    )
+    assert np.allclose(w_xgh[:, 2], 0.0)
+    assert w_xgh[0, 0] == pytest.approx(1.0, abs=1e-12)
+    assert w_xgh[1, 1] == pytest.approx(1.0, abs=1e-12)
+    assert np.allclose(w_xgh.sum(axis=1), 1.0, atol=1e-12)
+
+    # Single active atom with symbol "X" (CHARGE = 1.0) or "" (CHARGE = 1.5)
+    alpha = 0.5
+    norm = (2.0 * alpha / np.pi) ** 0.75
+    for sym, chg in (("X", 1.0), ("", 1.5)):
+        w_n = Wavefunction(
+            symbols=[sym],
+            coords=[[0.0, 0.0, 0.0]],
+            charges=[chg],
+            centers=[0],
+            types=[1],
+            exponents=[alpha],
+            coefficients=[[norm]],
+            occ=[0.0],
+        )
+        w_p = copy.deepcopy(w_n)
+        w_p.occupations = np.array([1.0])
+        cond, ints = _integrate_becke_condensed(w_n, w_p, None, max_workers=1)
+        assert ints["f_plus"] == pytest.approx(1.0, abs=1e-4)
+        assert cond["f_plus"][0] == pytest.approx(1.0, abs=1e-4)
+
+    # Two atoms ["O", "X"] with orbital centered tightly on X (charge = 1.0)
+    alpha_tight = 2.0
+    norm_tight = (2.0 * alpha_tight / np.pi) ** 0.75
+    w2_n = Wavefunction(
+        symbols=["O", "X"],
+        coords=[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]],
+        charges=[8.0, 1.0],
+        centers=[1],
+        types=[1],
+        exponents=[alpha_tight],
+        coefficients=[[norm_tight]],
+        occ=[0.0],
+    )
+    w2_p = copy.deepcopy(w2_n)
+    w2_p.occupations = np.array([1.0])
+    cond2, ints2 = _integrate_becke_condensed(w2_n, w2_p, None, max_workers=1)
+    assert ints2["f_plus"] == pytest.approx(1.0, abs=1e-4)
+    assert cond2["f_plus"][1] > 0.99
+    assert cond2["f_plus"][0] < 0.01
+
+
+def test_write_cube_element_labeled_ghost_atom_vs_ecp(tmp_path):
+    """BSSE ghost atoms (charge <= 0) write Z=0; ECP atoms (charge > 0) keep true Z."""
+    from fukui_analyzer.fukui import FukuiGrid
+    from fukui_analyzer.wavefunction import Wavefunction
+
+    wfn = Wavefunction(
+        symbols=["O", "C", "I"],
+        coords=[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 3.0, 0.0]],
+        charges=[8.0, 0.0, 7.0],  # C is BSSE ghost (0.0); I is ECP (7.0)
+        centers=[0],
+        types=[1],
+        exponents=[1.0],
+        coefficients=[[1.0]],
+        occ=[2.0],
+    )
+    vals = np.zeros((2, 2, 2), dtype=float)
+    grid = FukuiGrid(
+        symbols=list(wfn.symbols),
+        coords=wfn.coords.copy(),
+        origin=np.array([0.0, 0.0, 0.0]),
+        spacing=np.array([0.5, 0.5, 0.5]),
+        shape=vals.shape,
+        fields={"f_plus": vals},
+        integrals={"f_plus": 0.0},
+        condensed={"f_plus": np.zeros(3)},
+        electrons_n=2.0,
+    )
+    cube_path = tmp_path / "bsse_ecp.cube"
+    write_cube(cube_path, wfn, grid, "f_plus")
+    atom_lines = cube_path.read_text(encoding="utf-8").splitlines()[6:9]
+    parsed = [(int(ln.split()[0]), float(ln.split()[1])) for ln in atom_lines]
+    assert parsed == [(8, 8.0), (0, 0.0), (53, 7.0)]

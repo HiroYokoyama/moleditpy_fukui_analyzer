@@ -702,14 +702,14 @@ def test_inplace_atom_edit_detected_and_moved_status_clears_without_grid(
 
     prev_status = window.status.text()
     window.follow_host()
-    assert window._moved == prev_status
+    assert window._moved is True
     assert "atoms moved" in window.status.text()
 
     # Reverting atom position while self.grid is None must clear _moved and
     # restore the previous status without getting stuck.
     conf.SetAtomPosition(0, Point3D(orig.x, orig.y, orig.z))
     window.follow_host()
-    assert window._moved is None
+    assert window._moved is False
     assert window.status.text() == prev_status
     assert not window.host_has_redrawn()
     window.close()
@@ -830,3 +830,215 @@ def test_host_knows_that_bond_orders_are_unknown(context, monkeypatch):
     assert mol.GetIntProp("_xyz_skip_checks") == 1
     assert sum(atom.GetTotalNumHs() for atom in mol.GetAtoms()) == 0
     assert mol.GetRingInfo().NumRings() == 1
+
+
+def test_build_molecule_element_labeled_ghost_atom_and_ecp():
+    """BSSE ghost atoms (charge <= 0) become atomic number 0; ECP atoms keep element Z."""
+    from fukui_analyzer.wavefunction import Wavefunction
+
+    wfn = Wavefunction(
+        symbols=["O", "C", "I"],
+        coords=[[0.0, 0.0, 0.0], [2.2, 0.0, 0.0], [0.0, 3.8, 0.0]],
+        charges=[8.0, 0.0, 7.0],
+        centers=[0],
+        types=[1],
+        exponents=[1.0],
+        coefficients=[[1.0]],
+        occ=[2.0],
+    )
+    mol = gui.build_molecule(wfn)
+    assert [a.GetAtomicNum() for a in mol.GetAtoms()] == [8, 0, 53]
+    assert mol.GetNumBonds() == 0
+
+
+def test_loading_new_neutral_clears_stale_not_found_optional_slots(
+    context, qapp, h2o_triplet_files, tmp_path, monkeypatch
+):
+    """Loading a new neutral wfn clears stale '(not found)' N+1/N-1 paths and labels."""
+    p_n, _, p_minus = h2o_triplet_files
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    window.restore(
+        {
+            "wfn_n": "/missing/h2o_n.wfn",
+            "wfn_plus": "/missing/h2o_plus.wfn",
+            "wfn_minus": "/missing/h2o_minus.wfn",
+        },
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": 1.0},
+        },
+    )
+    assert "(not found)" in window.file_labels["wfn_plus"].text()
+    assert window.paths["wfn_plus"] == "/missing/h2o_plus.wfn"
+
+    # Loading a new neutral wavefunction must clear stale unloaded paths/labels.
+    assert window.load_file("wfn_n", p_n)
+    assert window.paths["wfn_plus"] == ""
+    assert window.paths["wfn_minus"] == ""
+    assert window.file_labels["wfn_plus"].text() == "Not loaded (optional)"
+    assert window.file_labels["wfn_minus"].text() == "Not loaded (optional)"
+    assert not window.clear_buttons["wfn_plus"].isEnabled()
+    assert not window.clear_buttons["wfn_minus"].isEnabled()
+    assert window.state_for_project()["wfn_plus"] == ""
+
+    # After loading a matching N-1 and calculating, CSV header must not leak h2o_plus.wfn.
+    assert window.load_file("wfn_minus", p_minus)
+    window.spacing_spin.setValue(0.6)
+    window.margin_spin.setValue(2.0)
+    window.calculate_button.click()
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
+
+    csv_out = tmp_path / "clean_header.csv"
+    monkeypatch.setattr(
+        gui.QFileDialog,
+        "getSaveFileName",
+        lambda *a, **kw: (str(csv_out), "CSV Files (*.csv)"),
+    )
+    window.export_csv()
+    content = csv_out.read_text(encoding="utf-8")
+    assert "h2o_plus.wfn" not in content
+    window.close()
+
+
+def test_follow_host_and_apply_grid_state_machine(context, qapp, h2o_triplet_files):
+    """Verify _host_other/_moved transitions across 0-actor, other->moved->orig, stale, and None."""
+    from rdkit import Chem
+    from rdkit.Geometry import Point3D
+
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+    window.spacing_spin.setValue(0.5)
+    window.margin_spin.setValue(2.5)
+    window.calculate_button.click()
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
+    assert window.grid is not None
+    assert window.export_button.isEnabled()
+
+    orig_mol = Chem.Mol(window._molecule)
+
+    # 1. 0-actor plotter switching back from another molecule must clear _host_other & redraw.
+    context._current_molecule = Chem.MolFromSmiles("CC")
+    context.plotter.actors.clear()
+    window.follow_host()
+    assert window._host_other is True
+    assert not window.export_button.isEnabled()
+    assert window._molecule_actors == {}
+
+    context._current_molecule = Chem.Mol(orig_mol)
+    context.plotter.actors.clear()
+    window.follow_host()
+    assert window._host_other is False
+    assert window._moved is False
+    assert window.export_button.isEnabled()
+    assert "fukui_pos" in context.plotter.actors
+    assert "another molecule" not in window.status.text()
+
+    # 2. other molecule -> moved same-atoms -> original geometry must not corrupt status.
+    context.current_molecule = Chem.MolFromSmiles("CC")
+    window.follow_host()
+    assert window._host_other is True
+
+    moved_mol = Chem.Mol(orig_mol)
+    conf = moved_mol.GetConformer()
+    p0 = conf.GetAtomPosition(0)
+    conf.SetAtomPosition(0, Point3D(p0.x + 1.0, p0.y, p0.z))
+    context.current_molecule = moved_mol
+    window.follow_host()
+    assert window._host_other is False
+    assert window._moved is True
+    assert "atoms moved" in window.status.text()
+
+    context.current_molecule = Chem.Mol(orig_mol)
+    window.follow_host()
+    assert window._host_other is False
+    assert window._moved is False
+    assert window.export_button.isEnabled()
+    assert "another molecule" not in window.status.text()
+    assert "Grid " in window.status.text()
+
+    # 3. atoms moved -> spacing changed (stale) -> atoms moved back must keep stale warning.
+    context.current_molecule = Chem.Mol(moved_mol)
+    window.follow_host()
+    assert window._moved is True
+
+    window.spacing_spin.setValue(0.3)
+    assert window._results_stale()
+    assert not window.export_button.isEnabled()
+    assert "stale" in window.status.text()
+
+    context.current_molecule = Chem.Mol(orig_mol)
+    window.follow_host()
+    assert window._moved is False
+    assert not window.export_button.isEnabled()
+    assert "stale" in window.status.text()
+
+    # Revert spacing so results are fresh again.
+    window.spacing_spin.setValue(0.5)
+    assert window.export_button.isEnabled()
+
+    # 4. _apply_grid when context.current_molecule is None must keep _host_other = True.
+    context.current_molecule = None
+    window._apply_grid(window.grid)
+    assert window._host_other is True
+    assert not window.export_button.isEnabled()
+    assert not window.export_cube_button.isEnabled()
+    assert "another molecule" in window.status.text()
+    window.close()
+
+
+def test_export_cancelled_when_state_changes_during_file_dialog(
+    context, qapp, h2o_triplet_files, tmp_path, monkeypatch
+):
+    """If host state invalidates export while QFileDialog is open, export must abort."""
+    from rdkit import Chem
+
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+    window.spacing_spin.setValue(0.6)
+    window.margin_spin.setValue(2.0)
+    window.calculate_button.click()
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
+
+    cube_out = tmp_path / "should_not_exist.cube"
+    csv_out = tmp_path / "should_not_exist.csv"
+
+    def switch_host_during_cube_dialog(*_a, **_kw):
+        context.current_molecule = Chem.MolFromSmiles("CC")
+        window.follow_host()
+        return (str(cube_out), "Gaussian Cube Files (*.cube *.cub)")
+
+    monkeypatch.setattr(
+        gui.QFileDialog, "getSaveFileName", switch_host_during_cube_dialog
+    )
+    window.export_cube()
+    assert not cube_out.exists()
+    assert "Export cancelled" in window.status.text()
+
+    # Restore host molecule, then invalidate grid during CSV file dialog.
+    context.current_molecule = Chem.Mol(window._molecule)
+    window.follow_host()
+    assert window.export_button.isEnabled()
+
+    def clear_grid_during_csv_dialog(*_a, **_kw):
+        window._invalidate_results()
+        return (str(csv_out), "CSV Files (*.csv)")
+
+    monkeypatch.setattr(
+        gui.QFileDialog, "getSaveFileName", clear_grid_during_csv_dialog
+    )
+    window.export_csv()
+    assert not csv_out.exists()
+    assert "Export cancelled" in window.status.text()
+    window.close()
