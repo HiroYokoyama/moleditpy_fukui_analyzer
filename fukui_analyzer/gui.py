@@ -82,9 +82,9 @@ def build_molecule(wfn):
     table = Chem.GetPeriodicTable()
     isotopes = {"D": 2, "T": 3}
     charges = getattr(wfn, "charges", ())
-    for index, (symbol, xyz) in enumerate(
-        zip(wfn.symbols, wfn.coords * BOHR_TO_ANGSTROM)
-    ):
+    coords_ang = wfn.coords * BOHR_TO_ANGSTROM
+    real_indices = []
+    for index, (symbol, xyz) in enumerate(zip(wfn.symbols, coords_ang)):
         if index < len(charges) and float(charges[index]) <= 0.0:
             number = 0
             iso = None
@@ -96,6 +96,8 @@ def build_molecule(wfn):
                 number = table.GetAtomicNumber(lookup)
             except RuntimeError:
                 number = 0
+        if number > 0:
+            real_indices.append(index)
         atom = Chem.Atom(number)
         if iso is not None:
             atom.SetIsotope(iso)
@@ -103,8 +105,33 @@ def build_molecule(wfn):
         mol.AddAtom(atom)
         conformer.SetAtomPosition(index, Point3D(*map(float, xyz)))
     mol.AddConformer(conformer)
-    if mol.GetNumAtoms() > 1 and all(atom.GetAtomicNum() for atom in mol.GetAtoms()):
-        rdDetermineBonds.DetermineConnectivity(mol)
+    if len(real_indices) == mol.GetNumAtoms():
+        if mol.GetNumAtoms() > 1:
+            try:
+                rdDetermineBonds.DetermineConnectivity(mol)
+            except (ValueError, RuntimeError):
+                pass
+    elif len(real_indices) > 1:
+        sub = Chem.RWMol()
+        sub_conf = Chem.Conformer(len(real_indices))
+        for sub_i, orig_i in enumerate(real_indices):
+            src = mol.GetAtomWithIdx(orig_i)
+            atom = Chem.Atom(src.GetAtomicNum())
+            atom.SetNoImplicit(True)
+            sub.AddAtom(atom)
+            sub_conf.SetAtomPosition(sub_i, Point3D(*map(float, coords_ang[orig_i])))
+        sub.AddConformer(sub_conf)
+        sub_mol = sub.GetMol()
+        try:
+            rdDetermineBonds.DetermineConnectivity(sub_mol)
+        except (ValueError, RuntimeError):
+            pass
+        for bond in sub_mol.GetBonds():
+            mol.AddBond(
+                real_indices[bond.GetBeginAtomIdx()],
+                real_indices[bond.GetEndAtomIdx()],
+                bond.GetBondType(),
+            )
     result = mol.GetMol()
     result.UpdatePropertyCache(strict=False)
     Chem.FastFindRings(result)

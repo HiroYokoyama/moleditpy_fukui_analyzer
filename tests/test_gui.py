@@ -848,7 +848,12 @@ def test_build_molecule_element_labeled_ghost_atom_and_ecp():
     )
     mol = gui.build_molecule(wfn)
     assert [a.GetAtomicNum() for a in mol.GetAtoms()] == [8, 0, 53]
-    assert mol.GetNumBonds() == 0
+    # Real O-I bond (3.8 bohr = 2.01 A) is preserved while ghost C (2.2 bohr) gets no bonds.
+    assert mol.GetAtomWithIdx(1).GetDegree() == 0
+    assert {
+        tuple(sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx())))
+        for b in mol.GetBonds()
+    } == {(0, 2)}
 
 
 def test_loading_new_neutral_clears_stale_not_found_optional_slots(
