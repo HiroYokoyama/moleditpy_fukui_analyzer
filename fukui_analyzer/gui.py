@@ -83,14 +83,16 @@ def build_molecule(wfn):
     for index, (symbol, xyz) in enumerate(
         zip(wfn.symbols, wfn.coords * BOHR_TO_ANGSTROM)
     ):
-        lookup = "H" if symbol in isotopes else symbol
+        sym = str(symbol).strip()
+        iso = isotopes.get(sym.upper())
+        lookup = "H" if iso is not None else sym
         try:
             number = table.GetAtomicNumber(lookup)
         except RuntimeError:
             number = 0
         atom = Chem.Atom(number)
-        if symbol in isotopes:
-            atom.SetIsotope(isotopes[symbol])
+        if iso is not None:
+            atom.SetIsotope(iso)
         atom.SetNoImplicit(True)
         mol.AddAtom(atom)
         conformer.SetAtomPosition(index, Point3D(*map(float, xyz)))
@@ -262,8 +264,8 @@ class FukuiDialog(QDialog):
         grid_row = QHBoxLayout()
         grid_row.addWidget(QLabel("Grid spacing (bohr):"))
         self.spacing_spin = QDoubleSpinBox()
+        self.spacing_spin.setDecimals(settings.DECIMALS["spacing"])
         self.spacing_spin.setRange(*settings.LIMITS["spacing"])
-        self.spacing_spin.setDecimals(2)
         self.spacing_spin.setSingleStep(0.05)
         self.spacing_spin.setValue(self.settings["spacing"])
         self.spacing_spin.valueChanged.connect(
@@ -274,8 +276,8 @@ class FukuiDialog(QDialog):
         grid_row.addSpacing(12)
         grid_row.addWidget(QLabel("Margin (bohr):"))
         self.margin_spin = QDoubleSpinBox()
+        self.margin_spin.setDecimals(settings.DECIMALS["margin"])
         self.margin_spin.setRange(*settings.LIMITS["margin"])
-        self.margin_spin.setDecimals(1)
         self.margin_spin.setSingleStep(0.5)
         self.margin_spin.setValue(self.settings["margin"])
         self.margin_spin.valueChanged.connect(
@@ -306,8 +308,8 @@ class FukuiDialog(QDialog):
 
         display_grid.addWidget(QLabel("Isovalue (a.u.):"), 0, 2)
         self.isovalue_spin = QDoubleSpinBox()
+        self.isovalue_spin.setDecimals(settings.DECIMALS["isovalue"])
         self.isovalue_spin.setRange(*settings.LIMITS["isovalue"])
-        self.isovalue_spin.setDecimals(4)
         self.isovalue_spin.setSingleStep(0.001)
         self.isovalue_spin.setValue(self.settings["isovalue"])
         self.isovalue_spin.valueChanged.connect(self._on_display_changed)
@@ -315,8 +317,8 @@ class FukuiDialog(QDialog):
 
         display_grid.addWidget(QLabel("Opacity:"), 0, 4)
         self.opacity_spin = QDoubleSpinBox()
+        self.opacity_spin.setDecimals(settings.DECIMALS["opacity"])
         self.opacity_spin.setRange(*settings.LIMITS["opacity"])
-        self.opacity_spin.setDecimals(2)
         self.opacity_spin.setSingleStep(0.05)
         self.opacity_spin.setValue(self.settings["opacity"])
         self.opacity_spin.valueChanged.connect(self._on_display_changed)
@@ -384,13 +386,46 @@ class FukuiDialog(QDialog):
     def _store_setting(self, key, value):
         self.settings = settings.sanitize({**self.settings, key: value})
 
+    def _restore_current_status(self):
+        """Restore the status label matching the current dialog state."""
+        if self._host_other:
+            self.status.setText(
+                "The 3D view shows another molecule now; overlay hidden "
+                "and export disabled. Results are kept: show the "
+                "wavefunction molecule again or recalculate to export."
+            )
+        elif self._results_stale():
+            self.status.setText(
+                "Grid spacing/margin changed; shown results are stale. "
+                "Recalculate to export."
+            )
+        elif self.grid is not None:
+            self._update_status_summary(self.grid.integrals, self.grid.shape)
+        elif self._restored_condensed is not None:
+            if self._restored_integrals:
+                self._update_status_summary(self._restored_integrals)
+            else:
+                self.status.setText("Restored condensed Fukui table.")
+        else:
+            ready = self.wfns["wfn_n"] is not None and (
+                self.wfns["wfn_plus"] is not None or self.wfns["wfn_minus"] is not None
+            )
+            self.status.setText(
+                "Wavefunctions loaded. Click Calculate to compute Fukui functions."
+                if ready
+                else "Load N and at least one of N+1 or N−1 wavefunction files."
+            )
+
     def _on_grid_param_changed(self, key, value):
+        was_stale = self._results_stale()
         self._store_setting(key, value)
         if self._results_stale():
             self.status.setText(
                 "Grid spacing/margin changed; shown results are stale. "
                 "Recalculate to export."
             )
+        elif was_stale:
+            self._restore_current_status()
         self._update_buttons()
 
     def _results_stale(self):
@@ -493,18 +528,39 @@ class FukuiDialog(QDialog):
             QMessageBox.critical(self, PLUGIN_NAME, str(exc))
             return False
 
-        # Validate geometry against N if N is already loaded (or against loaded charged states)
-        candidate = {**self.wfns, slot: wfn}
-        if candidate["wfn_n"] is not None and (
-            candidate["wfn_plus"] is not None or candidate["wfn_minus"] is not None
-        ):
-            try:
-                validate_wavefunctions(
-                    candidate["wfn_n"], candidate["wfn_plus"], candidate["wfn_minus"]
-                )
-            except (GeometryMismatchError, ValueError) as exc:
-                QMessageBox.critical(self, PLUGIN_NAME, str(exc))
-                return False
+        cleared_slots = []
+        if slot == "wfn_n":
+            # Switching to a new neutral molecule clears any previously loaded
+            # N+1 / N-1 slots whose geometry or electron count no longer match.
+            for opt, label in (("wfn_plus", "N+1"), ("wfn_minus", "N−1")):
+                other = self.wfns[opt]
+                if other is None:
+                    continue
+                try:
+                    validate_wavefunctions(
+                        wfn,
+                        wfn_plus=other if opt == "wfn_plus" else None,
+                        wfn_minus=other if opt == "wfn_minus" else None,
+                    )
+                except (GeometryMismatchError, ValueError):
+                    self.wfns[opt] = None
+                    self.paths[opt] = ""
+                    self.file_labels[opt].setText("Not loaded (optional)")
+                    self.clear_buttons[opt].setEnabled(False)
+                    cleared_slots.append(label)
+        else:
+            # Validate charged states against N if N is already loaded
+            candidate = {**self.wfns, slot: wfn}
+            if candidate["wfn_n"] is not None:
+                try:
+                    validate_wavefunctions(
+                        candidate["wfn_n"],
+                        candidate["wfn_plus"],
+                        candidate["wfn_minus"],
+                    )
+                except (GeometryMismatchError, ValueError) as exc:
+                    QMessageBox.critical(self, PLUGIN_NAME, str(exc))
+                    return False
 
         self.wfns[slot] = wfn
         self.paths[slot] = path
@@ -516,6 +572,12 @@ class FukuiDialog(QDialog):
             self.clear_buttons[slot].setEnabled(True)
 
         self._invalidate_results()
+        if cleared_slots:
+            joined = " and ".join(cleared_slots)
+            self.status.setText(
+                f"Loaded new neutral wavefunction and cleared incompatible {joined} "
+                "file(s). Load matching N+1 or N−1 wavefunction file(s)."
+            )
         if slot == "wfn_n" and show_molecule:
             self._load_molecule_into_host(wfn)
 
@@ -533,20 +595,32 @@ class FukuiDialog(QDialog):
         self._update_buttons()
 
     def _load_molecule_into_host(self, wfn):
-        mol = build_molecule(wfn)
-        self._molecule = mol
-        self._moved = None
-        current = self.context.current_molecule
-        if current is None or not same_geometry(mol, current):
-            self.opening = True
-            try:
-                self.context.current_molecule = mol
-                self.context.enter_3d_viewer_mode()
-                self.context.reset_3d_camera()
-            finally:
-                self.opening = False
-        self.note_molecule_actors()
-        self.timer.start()
+        from rdkit import Chem
+
+        try:
+            mol = build_molecule(wfn)
+            current = self.context.current_molecule
+            if current is None or not same_geometry(mol, current):
+                self.opening = True
+                try:
+                    self.context.current_molecule = Chem.Mol(mol)
+                    self.context.enter_3d_viewer_mode()
+                    self.context.reset_3d_camera()
+                finally:
+                    self.opening = False
+            self._molecule = mol
+            self._moved = None
+            self._host_other = False
+            self.note_molecule_actors()
+            self.timer.start()
+        except Exception as exc:  # noqa: BLE001
+            self._molecule = None
+            self._molecule_actors = {}
+            self._moved = None
+            self.timer.stop()
+            _LOG.warning(
+                "Fukui Function Analyzer: loading molecule into 3D view failed: %s", exc
+            )
 
     def _update_buttons(self):
         ready = self.wfns["wfn_n"] is not None and (
@@ -635,7 +709,15 @@ class FukuiDialog(QDialog):
 
     def _apply_grid(self, grid: FukuiGrid, params=None):
         self.grid = grid
-        self._host_other = False
+        current = self.context.current_molecule
+        if (
+            self._molecule is not None
+            and current is not None
+            and not same_atoms(self._molecule, current)
+        ):
+            self._host_other = True
+        else:
+            self._host_other = False
         self._result_params = params or (
             self.settings["spacing"],
             self.settings["margin"],
@@ -654,9 +736,13 @@ class FukuiDialog(QDialog):
                 self.quantity_combo.setCurrentIndex(idx)
                 self.quantity_combo.blockSignals(False)
 
-        self._populate_table(grid.symbols, grid.condensed, grid.integrals)
-        self._update_status_summary(grid.integrals, grid.shape)
+        self._populate_table(grid.symbols, grid.condensed)
+        if self._host_other:
+            self._restore_current_status()
+        else:
+            self._update_status_summary(grid.integrals, grid.shape)
         self.draw()
+        self._update_buttons()
         self.context.mark_project_modified()
 
     def _on_succeeded(self, grid: FukuiGrid, worker=None):
@@ -708,7 +794,7 @@ class FukuiDialog(QDialog):
 
     # -- table & CSV export -----------------------------------------------
 
-    def _populate_table(self, symbols, condensed, integrals=None):
+    def _populate_table(self, symbols, condensed):
         n_atoms = len(symbols)
         self.table.setRowCount(n_atoms + 1)
         for row, sym in enumerate(symbols):
@@ -749,6 +835,12 @@ class FukuiDialog(QDialog):
         self.status.setText(" | ".join(parts))
 
     def export_cube(self):
+        if self._worker is not None:
+            self.status.setText(
+                "Export blocked: a calculation is running. "
+                "Wait for it to finish to export."
+            )
+            return
         if self.grid is None or self._export_blocked():
             if self._export_blocked():
                 self.status.setText(
@@ -935,10 +1027,18 @@ class FukuiDialog(QDialog):
             ):
                 return
             if shown:
+                was_other = self._host_other
                 if self._host_other:
                     self._host_other = False
                     self._update_buttons()
-                self.draw()
+                if self._moved is not None:
+                    self.status.setText(self._moved)
+                    self._moved = None
+                elif was_other:
+                    self._restore_current_status()
+                self.note_molecule_actors()
+                if self.grid is not None:
+                    self.draw()
                 return
             current = self.context.current_molecule
             if (
@@ -1010,6 +1110,9 @@ class FukuiDialog(QDialog):
     def restore(self, paths, state):
         """Restore saved paths, settings, and condensed Fukui table from a project."""
         self._stop_worker()
+        self.timer.stop()
+        self._molecule = None
+        self._molecule_actors = {}
         self._host_other = False
         for slot in ("wfn_n", "wfn_plus", "wfn_minus"):
             self.wfns[slot] = None
@@ -1055,7 +1158,6 @@ class FukuiDialog(QDialog):
                 if not self.load_file(slot, p, show_molecule=(slot == "wfn_n")):
                     load_failed = True
             elif p:
-                load_failed = True
                 self.paths[slot] = p
                 self.file_labels[slot].setText(
                     f"{shortened(os.path.basename(p))} (not found)"
@@ -1116,7 +1218,6 @@ class FukuiDialog(QDialog):
                 self._populate_table(
                     self._restored_symbols,
                     self._restored_condensed,
-                    self._restored_integrals,
                 )
                 if self._results_stale():
                     self.status.setText(

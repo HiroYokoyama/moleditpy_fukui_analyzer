@@ -550,12 +550,17 @@ def test_spacing_change_blocks_export_until_reverted(context, qapp, h2o_triplet_
 
     window.spacing_spin.setValue(0.5)
     assert window.export_button.isEnabled()
+    assert "stale" not in window.status.text().lower()
     window.margin_spin.setValue(3.0)
     assert not window.export_button.isEnabled()
     window.close()
 
 
-def test_restore_invalid_data_dropped_gracefully(context, qapp, h2o_triplet_files):
+def test_restore_invalid_data_dropped_gracefully(
+    context, qapp, h2o_triplet_files, tmp_path, monkeypatch
+):
+    shown = []
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: shown.append(a[-1]))
     p_n, p_plus, _ = h2o_triplet_files
     context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
@@ -582,10 +587,27 @@ def test_restore_invalid_data_dropped_gracefully(context, qapp, h2o_triplet_file
     assert window._restored_condensed is None
     assert window.table.rowCount() == 0
     assert not window.export_button.isEnabled()
-    # A wavefunction file that fails to load must not leave an
-    # exportable restored table behind.
+    # Missing wavefunction files on disk still restore the saved condensed table.
     window.restore(
-        {"wfn_n": p_n, "wfn_plus": "/nonexistent/h2o_plus.wfn"},
+        {
+            "wfn_n": "/nonexistent/h2o_n.wfn",
+            "wfn_plus": "/nonexistent/h2o_plus.wfn",
+        },
+        {
+            "symbols": ["O", "H", "H"],
+            "condensed": {"f_plus": [0.8, 0.1, 0.1]},
+            "integrals": {"f_plus": 1.0},
+        },
+    )
+    assert window._restored_condensed == {"f_plus": [0.8, 0.1, 0.1]}
+    assert window.table.rowCount() == 4
+    assert window.export_button.isEnabled()
+    assert "(not found)" in window.file_labels["wfn_n"].text()
+    # An existing wavefunction file that fails to parse/validate drops the table.
+    corrupt = tmp_path / "corrupt.wfn"
+    corrupt.write_text("not a valid wavefunction", encoding="utf-8")
+    window.restore(
+        {"wfn_n": p_n, "wfn_plus": str(corrupt)},
         {
             "symbols": ["O", "H", "H"],
             "condensed": {"f_plus": [0.8, 0.1, 0.1]},
@@ -594,6 +616,7 @@ def test_restore_invalid_data_dropped_gracefully(context, qapp, h2o_triplet_file
     )
     assert window._restored_condensed is None
     assert not window.export_button.isEnabled()
+    assert shown
     window.close()
 
 
@@ -653,5 +676,108 @@ def test_stale_results_stay_stale_across_project_save_restore(
     window.export_csv()
     assert "calculation is running" in window.status.text()
     assert not csv_out.exists()
+    window.export_cube()
+    assert "calculation is running" in window.status.text()
     window._worker = None
+    window.close()
+
+
+def test_inplace_atom_edit_detected_and_moved_status_clears_without_grid(
+    context, qapp, h2o_triplet_files
+):
+    from rdkit.Geometry import Point3D
+
+    p_n, _, _ = h2o_triplet_files
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file("wfn_n", p_n)
+    assert window._molecule is not None
+    assert context.current_molecule is not window._molecule
+
+    # In-place conformer edit in host must NOT mutate window._molecule.
+    conf = context.current_molecule.GetConformer()
+    orig = conf.GetAtomPosition(0)
+    conf.SetAtomPosition(0, Point3D(orig.x + 1.5, orig.y, orig.z))
+    assert not gui.same_geometry(window._molecule, context.current_molecule)
+
+    prev_status = window.status.text()
+    window.follow_host()
+    assert window._moved == prev_status
+    assert "atoms moved" in window.status.text()
+
+    # Reverting atom position while self.grid is None must clear _moved and
+    # restore the previous status without getting stuck.
+    conf.SetAtomPosition(0, Point3D(orig.x, orig.y, orig.z))
+    window.follow_host()
+    assert window._moved is None
+    assert window.status.text() == prev_status
+    assert not window.host_has_redrawn()
+    window.close()
+
+
+def test_isovalue_spin_supports_1e_minus_5(context, qapp):
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.isovalue_spin.decimals() == 5
+    assert window.isovalue_spin.minimum() == pytest.approx(1e-5)
+    window.isovalue_spin.setValue(1e-5)
+    assert window.isovalue_spin.value() == pytest.approx(1e-5)
+    assert window.settings["isovalue"] == pytest.approx(1e-5)
+    window.close()
+
+
+def test_switching_neutral_molecule_clears_incompatible_charged_slots(
+    context, qapp, h2o_triplet_files, monkeypatch
+):
+    shown = []
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: shown.append(a[-1]))
+    p_n, p_plus, p_minus = h2o_triplet_files
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+    assert window.load_file("wfn_minus", p_minus)
+
+    # Loading a different molecule into Neutral (N) clears stale N+1/N-1 cleanly.
+    benzene_path = os.path.join(FOLDER, "benzene.wfn")
+    assert window.load_file("wfn_n", benzene_path)
+    assert shown == []
+    assert window.paths["wfn_n"] == benzene_path
+    assert window.wfns["wfn_plus"] is None
+    assert window.wfns["wfn_minus"] is None
+    assert window.paths["wfn_plus"] == ""
+    assert window.paths["wfn_minus"] == ""
+    assert "cleared incompatible" in window.status.text().lower()
+    assert context.current_molecule.GetNumAtoms() == 12
+    window.close()
+
+
+def test_apply_grid_keeps_host_other_when_host_shows_another_molecule(
+    context, qapp, h2o_triplet_files
+):
+    from rdkit import Chem
+
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+
+    # Host switches to another molecule before results arrive.
+    context.current_molecule = Chem.MolFromSmiles("CC")
+    window.follow_host()
+    assert window._host_other
+
+    window.spacing_spin.setValue(0.6)
+    window.margin_spin.setValue(2.0)
+    window.calculate_button.click()
+    assert window._worker is not None and window._worker.wait(60000)
+    qapp.processEvents()
+
+    assert window.grid is not None
+    assert window._host_other
+    assert not window.export_button.isEnabled()
+    assert not window.export_cube_button.isEnabled()
+    assert "another molecule" in window.status.text()
     window.close()

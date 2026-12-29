@@ -59,6 +59,20 @@ _BRAGG_SLATER_ANGSTROM = {
     "Ir": 1.35, "Pt": 1.35, "Au": 1.35, "Hg": 1.50, "Tl": 1.90, "Pb": 1.80, "Bi": 1.60,
 }  # fmt: skip
 
+_GHOST_SYMBOLS = frozenset({"", "BQ", "GH", "GHOST", "X"})
+
+#: Atom-centered Becke quadrature grid defaults (Gauss-Legendre radial mapped to
+#: (0, inf) via r = r_m * (1+t)/(1-t) and Gauss-Legendre polar x uniform azimuthal).
+_QUAD_RADIAL = 50
+_QUAD_POLAR = 16
+_QUAD_AZIMUTHAL = 32
+_QUAD_CORE_POLAR = 6
+_QUAD_CORE_AZIMUTHAL = 12
+_QUAD_FAR_POLAR = 12
+_QUAD_FAR_AZIMUTHAL = 24
+_BECKE_WEIGHT_CUTOFF = 1e-14
+_QUAD_CHUNK_SIZE = 4096
+
 QUANTITY_ORDER = ("f_plus", "f_minus", "f_zero", "dual")
 
 
@@ -226,19 +240,48 @@ def becke_weights(
     coords: np.ndarray,
     symbols: list[str],
     *,
+    charges: np.ndarray | None = None,
     a_matrix: np.ndarray | None = None,
     r_ab: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute Becke fuzzy atomic partitioning weights w_A(r) of shape (M, n_atoms).
 
-    At every point r, sum_A w_A(r) == 1.
+    Ghost atoms (``charges <= 0``, or ``Bq``/empty symbols when *charges* is
+    omitted) are excluded from partitioning and always receive weight ``0.0``;
+    for all real atoms, ``sum_A w_A(r) == 1`` at every point ``r``.
     """
     n_points = len(points)
     n_atoms = len(coords)
     if n_atoms == 0:
         return np.zeros((n_points, 0), dtype=float)
-    if n_atoms == 1:
-        return np.ones((n_points, 1), dtype=float)
+
+    if charges is not None:
+        active_mask = np.asarray(charges, dtype=float) > 0.0
+    else:
+        active_mask = np.array(
+            [str(sym).strip().upper() not in _GHOST_SYMBOLS for sym in symbols],
+            dtype=bool,
+        )
+    active_idx = np.flatnonzero(active_mask)
+    n_active = len(active_idx)
+    if n_active == 0:
+        return np.zeros((n_points, n_atoms), dtype=float)
+    if n_active == 1:
+        out = np.zeros((n_points, n_atoms), dtype=float)
+        out[:, active_idx[0]] = 1.0
+        return out
+
+    if n_active < n_atoms:
+        act_coords = coords[active_idx]
+        act_symbols = [symbols[i] for i in active_idx]
+        act_a = None if a_matrix is None else a_matrix[np.ix_(active_idx, active_idx)]
+        act_r = None if r_ab is None else r_ab[np.ix_(active_idx, active_idx)]
+        act_weights = becke_weights(
+            points, act_coords, act_symbols, a_matrix=act_a, r_ab=act_r
+        )
+        out = np.zeros((n_points, n_atoms), dtype=float)
+        out[:, active_idx] = act_weights
+        return out
 
     if a_matrix is None:
         a_matrix = _becke_a_matrix(symbols)
@@ -280,6 +323,194 @@ def becke_weights(
         cell[zero_mask, nearest] = 1.0
         total[zero_mask, 0] = 1.0
     return cell / total
+
+
+def _spherical_product_grid(
+    polar: int, azimuthal: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return unit-sphere points ``(P, 3)`` and solid-angle weights ``(P,)``."""
+    u, wu = np.polynomial.legendre.leggauss(polar)
+    phi = 2.0 * np.pi * np.arange(azimuthal, dtype=float) / azimuthal
+    sin_theta = np.sqrt(1.0 - u * u)
+    sphere = np.stack(
+        [
+            np.outer(sin_theta, np.cos(phi)),
+            np.outer(sin_theta, np.sin(phi)),
+            np.outer(u, np.ones(azimuthal, dtype=float)),
+        ],
+        axis=-1,
+    ).reshape(-1, 3)
+    weights = np.repeat(wu, azimuthal) * (2.0 * np.pi / azimuthal)
+    return sphere, weights
+
+
+def _integrate_becke_condensed(
+    wfn_n: Wavefunction,
+    wfn_plus: Wavefunction | None,
+    wfn_minus: Wavefunction | None,
+    *,
+    radial: int = _QUAD_RADIAL,
+    polar: int = _QUAD_POLAR,
+    azimuthal: int = _QUAD_AZIMUTHAL,
+    progress=None,
+    check_cancel=None,
+    max_workers: int | None = None,
+) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+    """Integrate condensed atomic Fukui indices and sum rules via Becke quadrature.
+
+    Uses atom-centered Gauss-Legendre radial shells mapped via
+    ``r = r_m * (1 + t) / (1 - t)`` (Becke 1988) paired with Gauss-Legendre
+    polar x uniform azimuthal angular grids. Ghost atoms (``charge <= 0``)
+    are excluded from quadrature centers and partitioning, receiving ``0.0``.
+    """
+    keys: list[str] = []
+    if wfn_plus is not None:
+        keys.append("f_plus")
+    if wfn_minus is not None:
+        keys.append("f_minus")
+    if wfn_plus is not None and wfn_minus is not None:
+        keys.extend(("f_zero", "dual"))
+
+    n_atoms = len(wfn_n.symbols)
+    condensed = {key: np.zeros(n_atoms, dtype=float) for key in keys}
+    active_indices = [i for i, q in enumerate(wfn_n.charges) if float(q) > 0.0]
+    if not active_indices:
+        return condensed, {key: 0.0 for key in keys}
+
+    active_coords = wfn_n.coords[active_indices]
+    active_symbols = [wfn_n.symbols[i] for i in active_indices]
+    a_matrix = _becke_a_matrix(active_symbols)
+    r_ab = np.linalg.norm(active_coords[:, None, :] - active_coords[None, :, :], axis=2)
+
+    exps = [
+        float(w.exponents.min())
+        for w in (wfn_n, wfn_plus, wfn_minus)
+        if w is not None and len(w.exponents)
+    ]
+    min_alpha = min(exps) if exps else 0.1
+    mol_span = float(
+        np.linalg.norm(wfn_n.coords[:, None, :] - wfn_n.coords[None, :, :], axis=2).max(
+            initial=0.0
+        )
+    )
+    r_max = max(25.0, math.sqrt(20.0 / min_alpha)) + mol_span
+
+    t, wt = np.polynomial.legendre.leggauss(radial)
+    r0 = (1.0 + t) / (1.0 - t)
+    wr0 = wt * 2.0 / (1.0 - t) ** 2
+
+    sph_hi, ws_hi = _spherical_product_grid(polar, azimuthal)
+    sph_core, ws_core = _spherical_product_grid(
+        min(polar, _QUAD_CORE_POLAR), min(azimuthal, _QUAD_CORE_AZIMUTHAL)
+    )
+    sph_far, ws_far = _spherical_product_grid(
+        min(polar, _QUAD_FAR_POLAR), min(azimuthal, _QUAD_FAR_AZIMUTHAL)
+    )
+
+    def eval_atom(local_idx: int) -> tuple[int, dict[str, float]]:
+        if check_cancel is not None:
+            check_cancel()
+        atom_idx = active_indices[local_idx]
+        sym = active_symbols[local_idx]
+        center = active_coords[local_idx]
+        bs_bohr = _BRAGG_SLATER_ANGSTROM.get(sym, 1.0) / BOHR_TO_ANGSTROM
+        rm = bs_bohr if sym in ("H", "D", "T") else 0.5 * bs_bohr
+        r_nodes = rm * r0
+        wr_nodes = rm * wr0
+
+        pts_list = []
+        vol_list = []
+        for ri, wri in zip(r_nodes, wr_nodes):
+            if ri > r_max:
+                continue
+            if ri < 0.25 * bs_bohr:
+                sph, ws = sph_core, ws_core
+            elif ri <= 12.0:
+                sph, ws = sph_hi, ws_hi
+            else:
+                sph, ws = sph_far, ws_far
+            pts_list.append(center + ri * sph)
+            vol_list.append((wri * ri * ri) * ws)
+
+        totals = {key: 0.0 for key in keys}
+        if not pts_list:
+            return atom_idx, totals
+
+        pts = np.concatenate(pts_list)
+        vol = np.concatenate(vol_list)
+        n_pts = len(pts)
+
+        for start in range(0, n_pts, _QUAD_CHUNK_SIZE):
+            if check_cancel is not None:
+                check_cancel()
+            stop = min(start + _QUAD_CHUNK_SIZE, n_pts)
+            chunk_pts = pts[start:stop]
+            w_becke = becke_weights(
+                chunk_pts,
+                active_coords,
+                active_symbols,
+                a_matrix=a_matrix,
+                r_ab=r_ab,
+            )[:, local_idx]
+            mask = w_becke > _BECKE_WEIGHT_CUTOFF
+            if not np.any(mask):
+                continue
+            pts_m = chunk_pts[mask]
+            w_m = vol[start:stop][mask] * w_becke[mask]
+
+            rho_n = wfn_n.density(pts_m)
+            rho_p = wfn_plus.density(pts_m) if wfn_plus is not None else None
+            rho_m = wfn_minus.density(pts_m) if wfn_minus is not None else None
+
+            if rho_p is not None:
+                totals["f_plus"] += float(w_m @ (rho_p - rho_n))
+            if rho_m is not None:
+                totals["f_minus"] += float(w_m @ (rho_n - rho_m))
+            if rho_p is not None and rho_m is not None:
+                totals["f_zero"] += float(w_m @ (0.5 * (rho_p - rho_m)))
+
+        if "dual" in totals:
+            totals["dual"] = totals["f_plus"] - totals["f_minus"]
+        return atom_idx, totals
+
+    n_active = len(active_indices)
+    workers = max_workers or max(1, min(os.cpu_count() or 1, 8, n_active))
+    completed = 0
+
+    if workers == 1:
+        for local_idx in range(n_active):
+            atom_idx, totals = eval_atom(local_idx)
+            for key, val in totals.items():
+                condensed[key][atom_idx] = val
+            completed += 1
+            if progress is not None:
+                progress(
+                    "Integrating condensed atomic Fukui indices",
+                    completed / n_active,
+                )
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(eval_atom, i) for i in range(n_active)]
+            try:
+                for fut in futures:
+                    if check_cancel is not None:
+                        check_cancel()
+                    atom_idx, totals = fut.result()
+                    for key, val in totals.items():
+                        condensed[key][atom_idx] = val
+                    completed += 1
+                    if progress is not None:
+                        progress(
+                            "Integrating condensed atomic Fukui indices",
+                            completed / n_active,
+                        )
+            except BaseException:
+                for pending in futures:
+                    pending.cancel()
+                raise
+
+    integrals = {key: float(arr.sum()) for key, arr in condensed.items()}
+    return condensed, integrals
 
 
 def build_grid_axes(
@@ -453,31 +684,17 @@ def compute_grid(
         fields["f_zero"] = 0.5 * (rho_plus - rho_minus)
         fields["dual"] = fields["f_plus"] - fields["f_minus"]
 
-    integrals = {key: float(arr.sum() * dv) for key, arr in fields.items()}
-
-    # Becke fuzzy atomic partitioning, integrated slice by slice along z
-    n_atoms = len(wfn_n.symbols)
-    condensed = {key: np.zeros(n_atoms, dtype=float) for key in fields}
-    a_matrix = _becke_a_matrix(wfn_n.symbols)
-    r_ab = np.linalg.norm(wfn_n.coords[:, None, :] - wfn_n.coords[None, :, :], axis=2)
-    xx, yy = np.meshgrid(xs, ys, indexing="ij")
-    xy_flat = np.column_stack([xx.ravel(), yy.ravel()])
-    n_xy = len(xy_flat)
-    pts = np.empty((n_xy, 3), dtype=float)
-    pts[:, :2] = xy_flat
-
-    for iz in range(nz):
-        if check_cancel is not None:
-            check_cancel()
-        pts[:, 2] = zs[iz]
-        weights = becke_weights(
-            pts, wfn_n.coords, wfn_n.symbols, a_matrix=a_matrix, r_ab=r_ab
-        )
-        for key, arr in fields.items():
-            vals = arr[:, :, iz].ravel()
-            condensed[key] += (vals @ weights) * dv
-        if progress is not None:
-            progress("Integrating condensed atomic Fukui indices", (iz + 1) / nz)
+    # Atom-centered Becke molecular quadrature for accurate condensed atomic
+    # Fukui indices and sum-rule integrals (resolves nuclear cusps and diffuse
+    # anion tails without Cartesian grid truncation error).
+    condensed, integrals = _integrate_becke_condensed(
+        wfn_n,
+        wfn_plus,
+        wfn_minus,
+        progress=progress,
+        check_cancel=check_cancel,
+        max_workers=max_workers,
+    )
 
     return FukuiGrid(
         symbols=list(wfn_n.symbols),
@@ -491,6 +708,11 @@ def compute_grid(
         electrons_n=wfn_n.all_electrons,
         electrons_plus=None if wfn_plus is None else wfn_plus.all_electrons,
         electrons_minus=None if wfn_minus is None else wfn_minus.all_electrons,
+        metadata={
+            "cartesian_integrals": {
+                key: float(arr.sum() * dv) for key, arr in fields.items()
+            }
+        },
     )
 
 
@@ -633,4 +855,4 @@ def write_cube(
                 row = values[ix, iy, :]
                 for start in range(0, nz, 6):
                     chunk = row[start : start + 6]
-                    handle.write("".join(f"{float(v):13.5E}" for v in chunk) + "\n")
+                    handle.write("".join(f"{float(v):14.5E}" for v in chunk) + "\n")
