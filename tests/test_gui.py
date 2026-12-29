@@ -781,3 +781,38 @@ def test_apply_grid_keeps_host_other_when_host_shows_another_molecule(
     assert not window.export_cube_button.isEnabled()
     assert "another molecule" in window.status.text()
     window.close()
+
+
+def test_closed_dialog_does_not_save_zombie_project_state(
+    context, qapp, h2o_triplet_files
+):
+    p_n, p_plus, _ = h2o_triplet_files
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file("wfn_n", p_n)
+    assert window.load_file("wfn_plus", p_plus)
+    assert window.isVisible()
+    assert context.save()["wfn_n"] == p_n
+
+    window.close()
+    assert not window.isVisible()
+    assert window.state_for_project() == {}
+    assert context.save() == {}
+
+
+def test_clear_overlay_guards_torn_down_plotter(context, qapp):
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    window._overlay_actors = {"fukui_pos": object()}
+
+    class DeadPlotter:
+        def remove_actor(self, name, render=True):
+            raise RuntimeError("wrapped C/C++ object has been deleted")
+
+        def render(self):
+            raise RuntimeError("wrapped C/C++ object has been deleted")
+
+    context.plotter = DeadPlotter()
+    window.clear_overlay()
+    assert window._overlay_actors == {}
+    window.close()

@@ -955,12 +955,15 @@ class FukuiDialog(QDialog):
 
     def clear_overlay(self):
         self._overlay_actors = {}
-        plotter = self.context.plotter
-        if plotter is None:
-            return
-        for name in _ACTORS:
-            plotter.remove_actor(name, render=False)
-        plotter.render()
+        try:
+            plotter = self.context.plotter
+            if plotter is None:
+                return
+            for name in _ACTORS:
+                plotter.remove_actor(name, render=False)
+            plotter.render()
+        except (RuntimeError, AttributeError) as exc:
+            _LOG.debug("Fukui Function Analyzer: clearing 3D overlay skipped: %s", exc)
 
     def draw(self, *_args):
         """Draw the positive and negative isosurface lobes for the selected quantity."""
@@ -1078,7 +1081,7 @@ class FukuiDialog(QDialog):
 
     def state_for_project(self):
         """Return a JSON-serializable dict for MoleditPy project save."""
-        if not self.paths["wfn_n"]:
+        if not self.isVisible() or not self.paths["wfn_n"]:
             return {}
         state = {
             "version": PLUGIN_VERSION,
