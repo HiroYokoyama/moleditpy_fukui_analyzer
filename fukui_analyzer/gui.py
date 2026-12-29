@@ -105,6 +105,19 @@ def build_molecule(wfn):
     return result
 
 
+def share_molecule(context, mol):
+    """Make *mol*, whose bonds come from the distances alone, the host's molecule.
+
+    MoleditPy then offers no 3D optimization and takes the properties from the atoms,
+    as for an XYZ file read without bond orders.
+    """
+    mol.SetIntProp("_xyz_skip_checks", 1)
+    host = context.get_main_window()
+    if host is not None:
+        host.is_xyz_derived = True
+    context.current_molecule = mol
+
+
 def same_atoms(first, second):
     """Return whether two RDKit molecules have the same elements in the same order."""
     return [a.GetAtomicNum() for a in first.GetAtoms()] == [
@@ -603,7 +616,7 @@ class FukuiDialog(QDialog):
             if current is None or not same_geometry(mol, current):
                 self.opening = True
                 try:
-                    self.context.current_molecule = Chem.Mol(mol)
+                    share_molecule(self.context, Chem.Mol(mol))
                     self.context.enter_3d_viewer_mode()
                     self.context.reset_3d_camera()
                 finally:

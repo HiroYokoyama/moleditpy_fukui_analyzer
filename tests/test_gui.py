@@ -816,3 +816,17 @@ def test_clear_overlay_guards_torn_down_plotter(context, qapp):
     window.clear_overlay()
     assert window._overlay_actors == {}
     window.close()
+
+
+def test_host_knows_that_bond_orders_are_unknown(context, monkeypatch):
+    """Bonds come from the distances: the host must not offer to optimize them."""
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    host = MagicMock(is_xyz_derived=False)
+    monkeypatch.setattr(context, "get_main_window", lambda: host)
+    window.load_file("wfn_n", os.path.join(FOLDER, "benzene.wfn"))
+    assert host.is_xyz_derived is True
+    mol = context.current_molecule
+    assert mol.GetIntProp("_xyz_skip_checks") == 1
+    assert sum(atom.GetTotalNumHs() for atom in mol.GetAtoms()) == 0
+    assert mol.GetRingInfo().NumRings() == 1
