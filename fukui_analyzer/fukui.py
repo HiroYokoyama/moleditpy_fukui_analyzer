@@ -43,8 +43,9 @@ GEOMETRY_TOLERANCE = 0.005
 #: 207M points (~10.8 GiB retained).
 MAX_GRID_POINTS = 16_000_000
 
-#: Bragg-Slater covalent radii (Angstrom) used for Becke heteroatomic partitioning.
-#: Converted to bohr on use; fallback 1.0 Angstrom for unlisted elements.
+#: Bragg-Slater covalent radii (Angstrom) used for Becke heteroatomic partitioning
+#: (Slater 1964, J. Chem. Phys. 41, 3199, with standard noble-gas and heavy-element
+#: extensions). Converted to bohr on use; fallback 1.0 Angstrom for unlisted symbols.
 _BRAGG_SLATER_ANGSTROM = {
     "H": 0.35, "D": 0.35, "T": 0.35, "He": 0.35,
     "Li": 1.45, "Be": 1.05, "B": 0.85, "C": 0.70, "N": 0.65, "O": 0.60, "F": 0.50, "Ne": 0.38,
@@ -55,8 +56,16 @@ _BRAGG_SLATER_ANGSTROM = {
     "Rb": 2.35, "Sr": 2.00, "Y": 1.80, "Zr": 1.55, "Nb": 1.45, "Mo": 1.45, "Tc": 1.35, "Ru": 1.30,
     "Rh": 1.35, "Pd": 1.40, "Ag": 1.60, "Cd": 1.55, "In": 1.55, "Sn": 1.45, "Sb": 1.45, "Te": 1.40,
     "I": 1.40, "Xe": 1.08,
-    "Cs": 2.60, "Ba": 2.15, "La": 1.95, "Hf": 1.55, "Ta": 1.45, "W": 1.35, "Re": 1.35, "Os": 1.30,
-    "Ir": 1.35, "Pt": 1.35, "Au": 1.35, "Hg": 1.50, "Tl": 1.90, "Pb": 1.80, "Bi": 1.60,
+    "Cs": 2.60, "Ba": 2.15, "La": 1.95,
+    "Ce": 1.85, "Pr": 1.85, "Nd": 1.85, "Pm": 1.85, "Sm": 1.85, "Eu": 1.85, "Gd": 1.80,
+    "Tb": 1.75, "Dy": 1.75, "Ho": 1.75, "Er": 1.75, "Tm": 1.75, "Yb": 1.75, "Lu": 1.75,
+    "Hf": 1.55, "Ta": 1.45, "W": 1.35, "Re": 1.35, "Os": 1.30, "Ir": 1.35, "Pt": 1.35, "Au": 1.35,
+    "Hg": 1.50, "Tl": 1.90, "Pb": 1.80, "Bi": 1.60, "Po": 1.90, "At": 1.45, "Rn": 1.20,
+    "Fr": 2.60, "Ra": 2.15, "Ac": 1.95,
+    "Th": 1.80, "Pa": 1.80, "U": 1.75, "Np": 1.75, "Pu": 1.75, "Am": 1.75, "Cm": 1.75,
+    "Bk": 1.75, "Cf": 1.75, "Es": 1.75, "Fm": 1.75, "Md": 1.75, "No": 1.75, "Lr": 1.75,
+    "Rf": 1.55, "Db": 1.45, "Sg": 1.35, "Bh": 1.35, "Hs": 1.30, "Mt": 1.35, "Ds": 1.35, "Rg": 1.35,
+    "Cn": 1.50, "Nh": 1.70, "Fl": 1.70, "Mc": 1.60, "Lv": 1.75, "Ts": 1.65, "Og": 1.57,
 }  # fmt: skip
 
 _GHOST_SYMBOLS = frozenset({"", "BQ", "GH", "GHOST", "X"})
@@ -274,10 +283,18 @@ def becke_weights(
     if n_active < n_atoms:
         act_coords = coords[active_idx]
         act_symbols = [symbols[i] for i in active_idx]
+        act_charges = (
+            None if charges is None else np.asarray(charges, dtype=float)[active_idx]
+        )
         act_a = None if a_matrix is None else a_matrix[np.ix_(active_idx, active_idx)]
         act_r = None if r_ab is None else r_ab[np.ix_(active_idx, active_idx)]
         act_weights = becke_weights(
-            points, act_coords, act_symbols, a_matrix=act_a, r_ab=act_r
+            points,
+            act_coords,
+            act_symbols,
+            charges=act_charges,
+            a_matrix=act_a,
+            r_ab=act_r,
         )
         out = np.zeros((n_points, n_atoms), dtype=float)
         out[:, active_idx] = act_weights
@@ -379,6 +396,7 @@ def _integrate_becke_condensed(
 
     active_coords = wfn_n.coords[active_indices]
     active_symbols = [wfn_n.symbols[i] for i in active_indices]
+    active_charges = np.asarray(wfn_n.charges, dtype=float)[active_indices]
     a_matrix = _becke_a_matrix(active_symbols)
     r_ab = np.linalg.norm(active_coords[:, None, :] - active_coords[None, :, :], axis=2)
 
@@ -449,6 +467,7 @@ def _integrate_becke_condensed(
                 chunk_pts,
                 active_coords,
                 active_symbols,
+                charges=active_charges,
                 a_matrix=a_matrix,
                 r_ab=r_ab,
             )[:, local_idx]
@@ -840,10 +859,13 @@ def write_cube(
         for idx, (sym, xyz) in enumerate(zip(grid.symbols, grid.coords)):
             if wfn is not None and idx < len(wfn.charges):
                 charge = float(wfn.charges[idx])
+                atomic_num = (
+                    0 if charge <= 0.0 else _SYMBOL_TO_ATOMIC_NUMBER.get(sym, 0)
+                )
             else:
-                charge = float(_SYMBOL_TO_ATOMIC_NUMBER.get(sym, 0))
-            atomic_num = _SYMBOL_TO_ATOMIC_NUMBER.get(sym, 0)
-            if atomic_num == 0 and charge > 0:
+                atomic_num = _SYMBOL_TO_ATOMIC_NUMBER.get(sym, 0)
+                charge = float(atomic_num)
+            if atomic_num == 0 and charge > 0.0:
                 atomic_num = round(charge)
             handle.write(
                 f"{atomic_num:5d}{charge:12.6f}"
