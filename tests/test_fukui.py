@@ -52,6 +52,13 @@ def _synthetic_h2o_triplet():
     return wfn_n, wfn_plus, wfn_minus
 
 
+def test_capital_label_of_an_ecp_atom_from_gamess():
+    """GAMESS, BiH3, RHF/SBKJC: "BI" with charge 5 is bismuth, not boron."""
+    wfn = read_wfn(os.path.join(FOLDER, "gamess_bih3_sbkjc.wfn"))
+    assert wfn.symbols == ["Bi", "H", "H", "H"]
+    assert wfn.missing_cores() == [0]
+
+
 def test_exact_integral_and_condensed_sum_rules():
     wfn_n, wfn_plus, wfn_minus = _synthetic_h2o_triplet()
     grid = compute_grid(wfn_n, wfn_plus, wfn_minus, spacing=0.25, margin=5.0)
