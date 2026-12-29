@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -69,6 +70,18 @@ def shortened(name, length=42):
     if len(name) <= length:
         return name
     return f"{name[: length // 2]}…{name[-(length // 2 - 1) :]}"
+
+
+def file_digest(path):
+    """Return the SHA-256 of a file's content, or None if it cannot be read."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 def build_molecule(wfn):
@@ -262,6 +275,7 @@ class FukuiDialog(QDialog):
         self.opening = False
         self.wfns = {"wfn_n": None, "wfn_plus": None, "wfn_minus": None}
         self.paths = {"wfn_n": "", "wfn_plus": "", "wfn_minus": ""}
+        self._digests = {}  # slot -> content digest of the file it was read from
         self.grid: FukuiGrid | None = None
         self._restored_condensed: dict[str, list[float]] | None = None
         self._restored_integrals: dict[str, float] | None = None
@@ -274,6 +288,7 @@ class FukuiDialog(QDialog):
         self._moved = False
         self._last_dir = ""
         self._result_params = None  # (spacing, margin) the shown results used
+        self._result_digests = {}  # slot -> digest of the file the results used
         self._host_other = False  # host shows another molecule; export blocked
         self._exporting = False
 
@@ -453,10 +468,7 @@ class FukuiDialog(QDialog):
                 "wavefunction molecule again or recalculate to export."
             )
         elif self._results_stale():
-            self.status.setText(
-                "Grid spacing/margin changed; shown results are stale. "
-                "Recalculate to export."
-            )
+            self.status.setText(self._stale_message())
         elif self._moved:
             self.status.setText(
                 "The atoms moved from the wavefunction geometry; overlay hidden."
@@ -482,24 +494,36 @@ class FukuiDialog(QDialog):
         was_stale = self._results_stale()
         self._store_setting(key, value)
         if self._results_stale():
-            self.status.setText(
-                "Grid spacing/margin changed; shown results are stale. "
-                "Recalculate to export."
-            )
+            self.status.setText(self._stale_message())
         elif was_stale:
             self._restore_current_status()
         self._update_buttons()
 
     def _results_stale(self):
-        """Whether shown results were computed with other spacing/margin."""
-        if self._result_params is None:
-            return False
+        """Whether shown results came from other files or another spacing/margin."""
         if self.grid is None and self._restored_condensed is None:
             return False
-        return self._result_params != (
+        if self._files_differ():
+            return True
+        return self._result_params is not None and self._result_params != (
             self.settings["spacing"],
             self.settings["margin"],
         )
+
+    def _files_differ(self):
+        """Whether a loaded file is not the one the shown results were made from."""
+        return any(
+            self._digests.get(slot) not in (None, digest)
+            for slot, digest in self._result_digests.items()
+        )
+
+    def _stale_message(self):
+        cause = (
+            "The wavefunction files changed since the calculation"
+            if self._files_differ()
+            else "Grid spacing/margin changed"
+        )
+        return f"{cause}; shown results are stale. Recalculate to export."
 
     def _export_blocked(self):
         return self._results_stale() or self._host_other
@@ -530,6 +554,8 @@ class FukuiDialog(QDialog):
         if qty:
             self._store_setting("quantity", qty)
             self._update_buttons()
+            if self.grid is not None and self._worker is None:
+                self._restore_current_status()
             self.draw()
 
     def _on_display_changed(self, *_args):
@@ -564,6 +590,7 @@ class FukuiDialog(QDialog):
         self._restored_integrals = None
         self._restored_symbols = None
         self._result_params = None
+        self._result_digests = {}
         self._moved = False
         self.table.setRowCount(0)
         try:
@@ -579,15 +606,48 @@ class FukuiDialog(QDialog):
             else "Load N and at least one of N+1 or N−1 wavefunction files."
         )
 
+    def _prepare_host_for_new_molecule(self, wfn):
+        """Start a new host document unless it already shows the molecule of *wfn*.
+
+        Replacing only the 3D molecule would leave the 2D structure and the file
+        name of the old document, and the next save would mix the two.
+        """
+        host = self.context.get_main_window()
+        if host is None:
+            return True
+        current = self.context.current_molecule
+        if current is not None and same_geometry(build_molecule(wfn), current):
+            return True
+        if not host.state_manager.check_unsaved_changes():
+            return False
+        self.clear_overlay()
+        self.opening = True
+        try:
+            host.edit_actions_manager.clear_all(skip_check=True)
+        finally:
+            self.opening = False
+        return True
+
     def load_file(self, slot, path, *, show_molecule=True):
-        """Load a .wfn/.wfx file into *slot* ('wfn_n', 'wfn_plus', or 'wfn_minus')."""
+        """Load a .wfn/.wfx file into *slot* ('wfn_n', 'wfn_plus', or 'wfn_minus').
+
+        Without *show_molecule* the host keeps the molecule that it has, if any.
+        """
         if self._worker is not None:
             return False
+        digest = file_digest(path)
         try:
             wfn = read_wfn(path)
             validate_wavefunction(wfn)
         except (OSError, WfnError, ValueError) as exc:
             QMessageBox.critical(self, PLUGIN_NAME, str(exc))
+            return False
+
+        if (
+            slot == "wfn_n"
+            and show_molecule
+            and not self._prepare_host_for_new_molecule(wfn)
+        ):
             return False
 
         cleared_slots = []
@@ -630,6 +690,7 @@ class FukuiDialog(QDialog):
 
         self.wfns[slot] = wfn
         self.paths[slot] = path
+        self._digests[slot] = digest
         self._last_dir = os.path.dirname(path)
         self.file_labels[slot].setText(
             f"{shortened(os.path.basename(path))} ({wfn.all_electrons:.1f} e⁻)"
@@ -644,8 +705,10 @@ class FukuiDialog(QDialog):
                 f"Loaded new neutral wavefunction and cleared incompatible {joined} "
                 "file(s). Load matching N+1 or N−1 wavefunction file(s)."
             )
-        if slot == "wfn_n" and show_molecule:
-            self._load_molecule_into_host(wfn)
+        if slot == "wfn_n":
+            self._load_molecule_into_host(
+                wfn, replace=show_molecule or self.context.current_molecule is None
+            )
 
         self._update_buttons()
         return True
@@ -660,13 +723,13 @@ class FukuiDialog(QDialog):
         self._invalidate_results()
         self._update_buttons()
 
-    def _load_molecule_into_host(self, wfn):
+    def _load_molecule_into_host(self, wfn, replace=True):
         from rdkit import Chem
 
         try:
             mol = build_molecule(wfn)
             current = self.context.current_molecule
-            if current is None or not same_geometry(mol, current):
+            if replace and (current is None or not same_geometry(mol, current)):
                 self.opening = True
                 try:
                     share_molecule(self.context, Chem.Mol(mol))
@@ -675,8 +738,7 @@ class FukuiDialog(QDialog):
                 finally:
                     self.opening = False
             self._molecule = mol
-            self._moved = False
-            self._host_other = False
+            self._compare_with_host()
             self.note_molecule_actors()
             self.timer.start()
         except Exception as exc:  # noqa: BLE001
@@ -688,6 +750,16 @@ class FukuiDialog(QDialog):
             _LOG.warning(
                 "Fukui Function Analyzer: loading molecule into 3D view failed: %s", exc
             )
+
+    def _compare_with_host(self):
+        """Note whether the host shows another molecule, or this one with moved atoms."""
+        current = self.context.current_molecule
+        self._host_other = self._molecule is not None and (
+            current is None or not same_atoms(self._molecule, current)
+        )
+        self._moved = (
+            self._molecule is not None and not self._host_other and not self.is_shown()
+        )
 
     def _update_buttons(self):
         ready = self.wfns["wfn_n"] is not None and (
@@ -719,8 +791,34 @@ class FukuiDialog(QDialog):
 
     # -- calculation ------------------------------------------------------
 
+    def _reload_changed_files(self):
+        """Read files again that were rewritten since they were loaded.
+
+        Returns whether all wavefunctions that were loaded still are.
+        """
+        loaded = [slot for slot, wfn in self.wfns.items() if wfn is not None]
+        changed = {
+            slot: self.paths[slot]
+            for slot in loaded
+            if file_digest(self.paths[slot]) not in (None, self._digests.get(slot))
+        }
+        for slot, path in changed.items():
+            if not self.load_file(slot, path, show_molecule=not self._host_other):
+                return False
+        lost = [slot for slot in loaded if self.wfns[slot] is None]
+        if lost:
+            names = " and ".join(
+                {"wfn_plus": "N+1", "wfn_minus": "N−1"}[slot] for slot in lost
+            )
+            self.status.setText(
+                f"The wavefunction files changed on disk and the {names} file no "
+                "longer matches N. Load a matching file, or press Calculate to go on "
+                "without it."
+            )
+        return not lost
+
     def calculate(self):
-        if self._worker is not None:
+        if self._worker is not None or not self._reload_changed_files():
             return
         try:
             validate_wavefunctions(
@@ -776,13 +874,12 @@ class FukuiDialog(QDialog):
 
     def _apply_grid(self, grid: FukuiGrid, params=None):
         self.grid = grid
-        current = self.context.current_molecule
-        self._host_other = self._molecule is not None and (
-            current is None or not same_atoms(self._molecule, current)
-        )
-        self._moved = (
-            self._molecule is not None and not self._host_other and not self.is_shown()
-        )
+        self._compare_with_host()
+        self._result_digests = {
+            slot: self._digests[slot]
+            for slot, wfn in self.wfns.items()
+            if wfn is not None and self._digests.get(slot)
+        }
         self._result_params = params or (
             self.settings["spacing"],
             self.settings["margin"],
@@ -1218,6 +1315,8 @@ class FukuiDialog(QDialog):
                 "spacing": self._result_params[0],
                 "margin": self._result_params[1],
             }
+        if "condensed" in state and self._result_digests:
+            state["result_files"] = dict(self._result_digests)
         return state
 
     def restore(self, paths, state):
@@ -1230,6 +1329,7 @@ class FukuiDialog(QDialog):
         for slot in ("wfn_n", "wfn_plus", "wfn_minus"):
             self.wfns[slot] = None
             self.paths[slot] = ""
+            self._digests.pop(slot, None)
             optional = slot in self.clear_buttons
             self.file_labels[slot].setText(
                 "Not loaded" + (" (optional)" if optional else "")
@@ -1268,7 +1368,7 @@ class FukuiDialog(QDialog):
         for slot in ("wfn_n", "wfn_plus", "wfn_minus"):
             p = paths.get(slot)
             if p and os.path.isfile(p):
-                if not self.load_file(slot, p, show_molecule=(slot == "wfn_n")):
+                if not self.load_file(slot, p, show_molecule=False):
                     load_failed = True
             elif p:
                 self.paths[slot] = p
@@ -1307,9 +1407,15 @@ class FukuiDialog(QDialog):
                     self.settings["spacing"],
                     self.settings["margin"],
                 )
+            # Projects saved before result_files existed carry no key either.
+            result_files = state.get("result_files", {})
+            files_ok = isinstance(result_files, dict) and all(
+                isinstance(digest, str) for digest in result_files.values()
+            )
             if (
                 valid_condensed
                 and result_params is not None
+                and files_ok
                 and not load_failed
                 and loaded_symbols in (None, symbols)
             ):
@@ -1328,18 +1434,22 @@ class FukuiDialog(QDialog):
                         if math.isfinite(number):
                             self._restored_integrals[k] = number
                 self._result_params = result_params
+                self._result_digests = {
+                    slot: result_files[slot]
+                    for slot in self.paths
+                    if slot in result_files
+                }
                 self._populate_table(
                     self._restored_symbols,
                     self._restored_condensed,
                 )
-                if self._results_stale():
-                    self.status.setText(
-                        "Restored results are stale: grid spacing/margin "
-                        "differ from the calculation. Recalculate to export."
-                    )
-                elif self._restored_integrals:
-                    self._update_status_summary(self._restored_integrals)
+                self._restore_current_status()
 
+        # The project keeps its own molecule; the files may hold another one.
+        if self._molecule is not None:
+            self._compare_with_host()
+            if self._host_other or self._moved:
+                self._restore_current_status()
         self._update_buttons()
 
     # -- lifecycle --------------------------------------------------------
