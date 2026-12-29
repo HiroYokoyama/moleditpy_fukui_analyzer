@@ -82,6 +82,11 @@ _QUAD_FAR_AZIMUTHAL = 24
 _BECKE_WEIGHT_CUTOFF = 1e-14
 _QUAD_CHUNK_SIZE = 4096
 
+#: Lowest accepted orbital occupation. Natural orbitals of a relaxed MP2 (or
+#: other non-variational) density have small negative occupations; they belong
+#: to the density and are used as they are.
+MIN_OCCUPATION = -0.1
+
 QUANTITY_ORDER = ("f_plus", "f_minus", "f_zero", "dual")
 
 
@@ -164,7 +169,7 @@ def validate_wavefunction(wfn: Wavefunction, label: str = "Wavefunction") -> Non
         raise ValueError(
             f"{label} wavefunction has a non-positive core-density exponent."
         )
-    if (wfn.occupations < 0).any():
+    if (wfn.occupations < MIN_OCCUPATION).any():
         raise ValueError(f"{label} wavefunction has a negative orbital occupation.")
     n_atoms = len(wfn.symbols)
     for name, centers in (("function", wfn.centers), ("core", wfn.core_centers)):

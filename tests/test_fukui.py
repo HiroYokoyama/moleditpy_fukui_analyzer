@@ -778,3 +778,26 @@ def test_write_cube_element_labeled_ghost_atom_vs_ecp(tmp_path):
     atom_lines = cube_path.read_text(encoding="utf-8").splitlines()[6:9]
     parsed = [(int(ln.split()[0]), float(ln.split()[1])) for ln in atom_lines]
     assert parsed == [(8, 8.0), (0, 0.0), (53, 7.0)]
+
+
+def test_small_negative_natural_occupations_are_accepted():
+    """Gaussian 16 MP2(Full)/6-311++G(d,p) relaxed density of water."""
+    wfn_n = read_wfn(os.path.join(FOLDER, "h2o_mp2.wfn"))
+    occupations = wfn_n.occupations.copy()
+    assert occupations.min() == pytest.approx(-0.0004511)
+    wfn_plus, wfn_minus = copy.deepcopy(wfn_n), copy.deepcopy(wfn_n)
+    homo = int(np.flatnonzero(occupations > 1.0)[-1])
+    wfn_plus.occupations[homo + 1] += 1.0
+    wfn_minus.occupations[homo] -= 1.0
+    validate_wavefunctions(wfn_n, wfn_plus, wfn_minus)
+    grid = compute_grid(wfn_n, wfn_plus, wfn_minus, spacing=0.8, margin=2.0)
+    assert grid.electrons_n == pytest.approx(10.0, abs=1e-5)
+    assert grid.integrals["f_plus"] == pytest.approx(1.0, abs=1e-3)
+    assert grid.integrals["f_minus"] == pytest.approx(1.0, abs=1e-3)
+    assert np.array_equal(wfn_n.occupations, occupations)  # nothing is clipped
+
+    with pytest.raises(ValueError, match=r"expected \+1"):
+        validate_wavefunctions(wfn_n, wfn_plus=wfn_minus)
+    wfn_n.occupations[-1] = -0.11
+    with pytest.raises(ValueError, match="negative orbital occupation"):
+        validate_wavefunctions(wfn_n, wfn_plus)

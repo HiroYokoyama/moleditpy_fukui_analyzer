@@ -1047,3 +1047,157 @@ def test_export_cancelled_when_state_changes_during_file_dialog(
     assert not csv_out.exists()
     assert "Export cancelled" in window.status.text()
     window.close()
+
+
+def _open_with(context, files, spacing=0.8):
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    window.spacing_spin.setValue(spacing)
+    window.margin_spin.setValue(2.0)
+    for slot, path in zip(("wfn_n", "wfn_plus", "wfn_minus"), files):
+        assert window.load_file(slot, path)
+    return window
+
+
+def _calculate(window, qapp):
+    """Run a calculation through the worker thread."""
+    window.calculate()
+    worker = window._worker
+    assert worker is not None
+    assert worker.wait(60000)
+    for _ in range(100):
+        qapp.processEvents()
+        if window._worker is None:
+            break
+    assert window.grid is not None
+
+
+def _rewrite_files(files):
+    """Replace the files by those of another calculation of the same molecule."""
+    src = os.path.join(FOLDER, "h2o_631gd.wfn")
+    p_n, _p_plus, p_minus = files
+    _write_modified_occ_wfn(src, p_n, {3: 1.0})
+    _write_modified_occ_wfn(src, p_minus, {2: 1.0, 3: 1.0})
+
+
+def _other_molecule():
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+    AllChem.EmbedMolecule(mol, randomSeed=1)
+    return mol
+
+
+def test_project_open_keeps_the_molecule_of_the_project(
+    context, qapp, h2o_triplet_files
+):
+    window = _open_with(context, h2o_triplet_files)
+    _calculate(window, qapp)
+    state = context.save()
+    window.close()
+
+    ethanol = _other_molecule()
+    context.current_molecule = ethanol
+    context.load(state)
+    qapp.processEvents()
+    window = context.windows[plugin.WINDOW_ID]
+    assert context.current_molecule is ethanol
+    # The saved results are kept, but marked as those of another molecule.
+    assert window.table.rowCount() == 4
+    assert "another molecule" in window.status.text()
+    assert not window.export_button.isEnabled()
+    assert context.save()["condensed"] == state["condensed"]
+
+    # Moved atoms of the same molecule are not put back either.
+    window.close()
+    moved = gui.build_molecule(gui.read_wfn(h2o_triplet_files[0]))
+    moved.GetConformer().SetAtomPosition(0, (0.0, 0.0, 1.0))
+    context.current_molecule = moved
+    context.load(state)
+    qapp.processEvents()
+    window = context.windows[plugin.WINDOW_ID]
+    assert context.current_molecule is moved
+    assert "moved" in window.status.text()
+
+
+def test_loading_neutral_starts_a_new_host_document(
+    context, qapp, h2o_triplet_files, monkeypatch
+):
+    host = MagicMock()
+    window = _open_with(context, ())
+    monkeypatch.setattr(context, "get_main_window", lambda: host)
+    ethanol = _other_molecule()
+    context.current_molecule = ethanol
+
+    host.state_manager.check_unsaved_changes.return_value = False
+    assert not window.load_file("wfn_n", h2o_triplet_files[0])
+    assert context.current_molecule is ethanol
+    assert window.wfns["wfn_n"] is None
+    host.edit_actions_manager.clear_all.assert_not_called()
+
+    host.state_manager.check_unsaved_changes.return_value = True
+    assert window.load_file("wfn_n", h2o_triplet_files[0])
+    host.edit_actions_manager.clear_all.assert_called_once_with(skip_check=True)
+    assert context.current_molecule.GetNumAtoms() == 3
+
+    # The molecule is already shown: the document stays.
+    assert window.load_file("wfn_n", h2o_triplet_files[0])
+    host.edit_actions_manager.clear_all.assert_called_once()
+
+
+def test_restored_table_of_rewritten_files_is_stale(context, qapp, h2o_triplet_files):
+    window = _open_with(context, h2o_triplet_files)
+    _calculate(window, qapp)
+    state = context.save()
+    window.close()
+    context.load(state)
+    qapp.processEvents()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.export_button.isEnabled()  # unchanged files: still current
+    window.close()
+
+    _rewrite_files(h2o_triplet_files)
+    for _ in range(2):  # saving the stale table must not make it current
+        context.load(state)
+        qapp.processEvents()
+        window = context.windows[plugin.WINDOW_ID]
+        assert "files changed" in window.status.text()
+        assert not window.export_button.isEnabled()
+        state = context.save()
+    _calculate(window, qapp)
+    assert window.export_button.isEnabled()
+
+
+def test_calculate_reads_rewritten_files_again(context, qapp, h2o_triplet_files):
+    from fukui_analyzer.fukui import compute_grid
+
+    window = _open_with(context, h2o_triplet_files)
+    _calculate(window, qapp)
+    before = window.grid.condensed["f_plus"]
+    _rewrite_files(h2o_triplet_files)
+    _calculate(window, qapp)
+    expected = compute_grid(
+        *map(gui.read_wfn, h2o_triplet_files), spacing=0.8, margin=2.0
+    ).condensed["f_plus"]
+    assert abs(expected - before).max() > 0.05
+    assert window.grid.condensed["f_plus"] == pytest.approx(expected, abs=1e-9)
+
+    # Only N rewritten, now with one electron less: N-1 no longer fits.
+    src = os.path.join(FOLDER, "h2o_631gd.wfn")
+    p_n, p_plus, _p_minus = h2o_triplet_files
+    _write_modified_occ_wfn(src, p_n, {2: 1.0, 3: 1.0})
+    _write_modified_occ_wfn(src, p_plus, {3: 1.0})
+    window.calculate()
+    assert window._worker is None
+    assert "N−1" in window.status.text()
+
+
+def test_unavailable_quantity_message_goes_away(context, qapp, h2o_triplet_files):
+    window = _open_with(context, h2o_triplet_files[:2])
+    _calculate(window, qapp)
+    combo = window.quantity_combo
+    combo.setCurrentIndex(combo.findData("f_minus"))
+    assert "not available" in window.status.text()
+    combo.setCurrentIndex(combo.findData("f_plus"))
+    assert "∫f⁺" in window.status.text()
