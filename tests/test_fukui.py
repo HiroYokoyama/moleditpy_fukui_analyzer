@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 
 import numpy as np
 import pytest
@@ -25,7 +26,7 @@ from fukui_analyzer.fukui import (
     validate_wavefunctions,
     write_cube,
 )
-from fukui_analyzer.wavefunction import BOHR_TO_ANGSTROM, read_wfn
+from fukui_analyzer.wavefunction import BOHR_TO_ANGSTROM, Wavefunction, read_wfn
 
 FOLDER = os.path.join(os.path.dirname(__file__), "sample_outputs")
 
@@ -423,12 +424,11 @@ def test_wavefunction_validation_outside_canonical():
     validate_wavefunctions(wfn_n, good, None)
 
 
-def test_csv_includes_integrals_and_grid_params():
-    text = format_condensed_csv(
-        ["O"], {"f_plus": [1.0]}, {"f_plus": 0.99}, spacing=0.25, margin=4.0
-    )
-    assert "# Grid spacing (bohr): 0.25" in text
-    assert "# Grid margin (bohr): 4" in text
+def test_csv_names_the_integrals_and_the_partition():
+    text = format_condensed_csv(["O"], {"f_plus": [1.0]}, {"f_plus": 0.99})
+    # The condensed values do not depend on the 3D grid.
+    assert "Grid spacing" not in text
+    assert "Bragg-Slater" in text
     assert "# Integral f_plus: 0.990000" in text
 
 
@@ -941,3 +941,69 @@ def test_missing_orbitals_are_reported():
     wfn_n.alpha_electrons = wfn_n.beta_electrons = 8
     note = missing_electrons_note(wfn_n, "N")
     assert "15.00 electrons" in note and "states 16" in note
+
+
+def _formaldehyde():
+    return [
+        read_wfn(os.path.join(FOLDER, f"h2co_{state}.wfn"))
+        for state in ("n", "plus", "minus")
+    ]
+
+
+def test_cube_comment_gives_both_integrals(tmp_path):
+    wfns = _formaldehyde()
+    grid = compute_grid(*wfns, spacing=0.6, margin=4.0)
+    write_cube(tmp_path / "f.cube", wfns[0], grid, "f_plus")
+    comment = (tmp_path / "f.cube").read_text("utf-8").splitlines()[1]
+    on_grid, everywhere = re.search(
+        r"on this grid (\S+), over all space (\S+)$", comment
+    ).groups()
+    assert float(on_grid) == pytest.approx(0.83, abs=0.02)
+    assert float(everywhere) == pytest.approx(1.0, abs=2e-3)
+
+
+def test_core_density_in_only_one_file_is_explained():
+    """HI with LANL2DZ: the .wfx file may hold the 46 core electrons, .wfn does not."""
+
+    def hydrogen_iodide(iodine_core, occupations):
+        wfn = Wavefunction(
+            symbols=["I", "H"],
+            coords=[[0.0, 0.0, 0.0], [0.0, 0.0, 3.04]],
+            charges=[7.0, 1.0],
+            centers=[0, 0, 0, 0, 1],
+            types=[1, 2, 3, 4, 1],
+            exponents=[0.3, 0.2, 0.2, 0.2, 0.4],
+            coefficients=np.eye(5),
+            occ=occupations,
+        )
+        if iodine_core:
+            wfn.core_centers = np.array([0])
+            wfn.core_exponents = np.array([5.0])
+            wfn.core_coefficients = np.array([46.0 * (5.0 / np.pi) ** 1.5])
+        return wfn
+
+    neutral = [2.0, 2.0, 2.0, 2.0, 0.0]
+    anion = [2.0, 2.0, 2.0, 2.0, 1.0]
+    validate_wavefunctions(
+        hydrogen_iodide(True, neutral), hydrogen_iodide(True, anion), None
+    )
+    for core in (True, False):
+        with pytest.raises(ValueError, match="core electrons") as error:
+            validate_wavefunctions(
+                hydrogen_iodide(core, neutral), hydrogen_iodide(not core, anion), None
+            )
+        assert f"Only the {'N' if core else 'N+1'} file" in str(error.value)
+
+
+def test_atom_pairs_can_be_cancelled():
+    """The loop over the pairs of a large molecule must notice Cancel."""
+
+    class Cancelled(Exception):
+        pass
+
+    def cancel():
+        raise Cancelled
+
+    wfn = read_wfn(os.path.join(FOLDER, "benzene.wfn"))
+    with pytest.raises(Cancelled):
+        becke_weights(np.zeros((5, 3)), wfn.coords, wfn.symbols, check_cancel=cancel)

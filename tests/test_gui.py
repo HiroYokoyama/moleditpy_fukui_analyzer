@@ -330,7 +330,6 @@ def test_zero_actor_host_redraw_restores_overlay(context, qapp, h2o_triplet_file
     assert window._worker is not None and window._worker.wait(60000)
     qapp.processEvents()
     assert "fukui_pos" in context.plotter.actors
-    assert window._molecule_actors == {}
 
     # Host wipes plotter actors (still 0 host actors) -> must be detected & redrawn
     context.plotter.actors.clear()
@@ -526,7 +525,7 @@ def test_host_other_molecule_keeps_table_but_blocks_export(
     window.close()
 
 
-def test_spacing_change_blocks_export_until_reverted(context, qapp, h2o_triplet_files):
+def test_spacing_change_blocks_only_the_cube(context, qapp, h2o_triplet_files):
     p_n, p_plus, p_minus = h2o_triplet_files
     context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
@@ -542,17 +541,17 @@ def test_spacing_change_blocks_export_until_reverted(context, qapp, h2o_triplet_
     assert window.export_cube_button.isEnabled()
 
     window.spacing_spin.setValue(0.25)
-    assert not window.export_button.isEnabled()
+    assert window.export_button.isEnabled()  # the table is independent of the grid
     assert not window.export_cube_button.isEnabled()
     assert "stale" in window.status.text()
-    window.export_csv()  # direct call also refused
+    window.export_cube()  # direct call also refused
     assert "blocked" in window.status.text()
 
     window.spacing_spin.setValue(0.5)
-    assert window.export_button.isEnabled()
+    assert window.export_cube_button.isEnabled()
     assert "stale" not in window.status.text().lower()
     window.margin_spin.setValue(3.0)
-    assert not window.export_button.isEnabled()
+    assert not window.export_cube_button.isEnabled()
     window.close()
 
 
@@ -638,10 +637,11 @@ def test_stale_results_stay_stale_across_project_save_restore(
     )
     assert window.export_button.isEnabled()
 
-    # Make the shown results stale, then save: the state must carry the
-    # parameters the results were computed with, not just the settings.
+    # Another spacing leaves the condensed table valid; the state must still carry
+    # the parameters that the results were computed with, not just the settings.
     window.spacing_spin.setValue(0.25)
-    assert not window.export_button.isEnabled()
+    assert window.export_button.isEnabled()
+    window._result_digests = {"wfn_n": "0" * 64}  # the N file was rewritten
     saved = window.state_for_project()
     assert saved["settings"]["spacing"] == 0.25
     assert saved["result_params"] == {"spacing": 0.5, "margin": 2.5}
@@ -655,9 +655,8 @@ def test_stale_results_stay_stale_across_project_save_restore(
     window.export_csv()  # direct call also refused
     assert "blocked" in window.status.text()
 
-    # Reverting to the calculation parameters re-enables export, and
-    # the CSV header records those parameters.
-    window.spacing_spin.setValue(0.5)
+    window._result_digests = {}
+    window._update_buttons()
     assert window.export_button.isEnabled()
     csv_out = tmp_path / "fukui_condensed.csv"
     monkeypatch.setattr(
@@ -667,8 +666,8 @@ def test_stale_results_stay_stale_across_project_save_restore(
     )
     window.export_csv()
     header = csv_out.read_text(encoding="utf-8")
-    assert "# Grid spacing (bohr): 0.5" in header
-    assert "# Grid margin (bohr): 2.5" in header
+    assert "Grid spacing" not in header
+    assert "Bragg-Slater" in header
 
     # A direct export call while a calculation runs is refused too.
     csv_out.unlink()
@@ -935,7 +934,6 @@ def test_follow_host_and_apply_grid_state_machine(context, qapp, h2o_triplet_fil
     window.follow_host()
     assert window._host_other is True
     assert not window.export_button.isEnabled()
-    assert window._molecule_actors == {}
 
     context._current_molecule = Chem.Mol(orig_mol)
     context.plotter.actors.clear()
@@ -976,13 +974,13 @@ def test_follow_host_and_apply_grid_state_machine(context, qapp, h2o_triplet_fil
 
     window.spacing_spin.setValue(0.3)
     assert window._results_stale()
-    assert not window.export_button.isEnabled()
+    assert not window.export_cube_button.isEnabled()
     assert "stale" in window.status.text()
 
     context.current_molecule = Chem.Mol(orig_mol)
     window.follow_host()
     assert window._moved is False
-    assert not window.export_button.isEnabled()
+    assert not window.export_cube_button.isEnabled()
     assert "stale" in window.status.text()
 
     # Revert spacing so results are fresh again.
@@ -1234,7 +1232,9 @@ def test_grid_cut_off_is_shown(context, tmp_path, monkeypatch):
     window._store_setting("quantity", "f_plus")
     grid = gui.compute_grid(*window.wfns.values(), spacing=0.6, margin=4.0)
     window._apply_grid(grid)
-    assert re.search(r"Outside the grid: 2\d % of f⁺$", window.status.text())
+    assert re.search(r"Outside the grid: 2\d % of f⁺; enlarge", window.status.text())
+    assert re.search(r"Sums over the 3D grid.*f⁺ 0\.8\d", window.status.text())
+    assert "atomic grids" in window.status.text()
     assert window.warning_label.text() == ""
     window.isovalue_spin.setValue(0.001)
     assert "edge of the grid" in window.warning_label.text()
@@ -1251,3 +1251,332 @@ def test_grid_cut_off_is_shown(context, tmp_path, monkeypatch):
     window.export_csv()
     assert "# Warning: The condensed f⁺ values add up" in out.read_text("utf-8")
     window.close()
+
+
+# -- together with the host and with other analyzers -------------------------
+
+MENU = "Analysis/Wavefunction/Fukui Function Analyzer..."
+
+
+def _host_module(name):
+    """Import a module of MoleditPy from the checkout beside this repository."""
+    here = os.path.dirname(os.path.dirname(__file__))
+    source = os.path.join(
+        os.path.dirname(here), "python_molecular_editor", "moleditpy", "src"
+    )
+    if not os.path.isdir(source):
+        pytest.skip("MoleditPy checkout not found")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(source)
+        return pytest.importorskip(name)
+
+
+@pytest.fixture
+def host(context, monkeypatch):
+    """A host whose undo history is the one of MoleditPy."""
+    logic = _host_module("moleditpy.ui.edit_actions_logic")
+    host = MagicMock(is_restoring_state=False, is_xyz_derived=False)
+    state = host.state_manager
+    state.data.atoms, state.data.bonds, state.data.next_atom_id = {}, {}, 0
+    state.has_unsaved_changes = False
+    state.check_unsaved_changes.return_value = True
+    state.get_current_state = lambda: {"mol": context.current_molecule}
+    state.set_state_from_data = lambda data: setattr(
+        context, "_current_molecule", data["mol"]
+    )
+    host.edit_3d_manager.constraints_3d = []
+    host.compute_manager.last_successful_optimization_method = None
+    type(host.view_3d_manager).current_mol = property(
+        lambda _self: context.current_molecule
+    )
+    host.set_has_unsaved_changes = lambda value: setattr(
+        state, "has_unsaved_changes", value
+    )
+    actions = logic.EditActionsManager(host)
+    monkeypatch.setattr(actions, "update_undo_redo_actions", lambda: None)
+
+    def clear_all(skip_check=False):
+        context._current_molecule = None
+        context.project = None
+        for reset in context.resets:
+            reset()
+        actions.reset_history()
+        host.set_has_unsaved_changes(False)
+
+    monkeypatch.setattr(actions, "clear_all", clear_all)
+    host.edit_actions_manager = actions
+    monkeypatch.setattr(context, "get_main_window", lambda: host)
+    # A MagicMock is no parent of a Qt window.
+    init = gui.FukuiDialog.__init__
+    monkeypatch.setattr(
+        gui.FukuiDialog, "__init__", lambda self, ctx, _parent=None: init(self, ctx)
+    )
+    actions.reset_history()
+    host.set_has_unsaved_changes(False)
+    return host
+
+
+def _move_an_atom(context, host):
+    from rdkit import Chem
+
+    moved = Chem.Mol(context.current_molecule)
+    moved.GetConformer().SetAtomPosition(0, (0.0, 0.0, 1.0))
+    context.current_molecule = moved
+    host.edit_actions_manager.push_undo_state()
+    return moved
+
+
+@pytest.mark.parametrize("opened_by_host", [False, True])
+def test_undo_returns_to_the_loaded_molecule(context, host, opened_by_host):
+    path = os.path.join(FOLDER, "benzene.wfn")
+    if opened_by_host:  # as the WFN/WFX Opener does
+        context.current_molecule = gui.build_molecule(gui.read_wfn(path))
+        context.project = path
+    context.menus[MENU]()
+    window = context.windows[plugin.WINDOW_ID]
+    if not opened_by_host:
+        assert window.load_file("wfn_n", path)
+    assert window.paths["wfn_n"] == path
+    assert not host.state_manager.has_unsaved_changes
+    loaded = context.current_molecule
+    _move_an_atom(context, host)
+    host.edit_actions_manager.undo()
+    assert context.current_molecule is not None
+    assert gui.same_geometry(context.current_molecule, loaded)
+
+
+def test_undo_steps_of_the_user_are_kept(context, host):
+    path = os.path.join(FOLDER, "benzene.wfn")
+    original = gui.build_molecule(gui.read_wfn(path))
+    context.current_molecule = original
+    context.project = path
+    host.edit_actions_manager.reset_history()
+    _move_an_atom(context, host)
+    context.current_molecule = original
+    host.edit_actions_manager.push_undo_state()
+    steps = len(host.edit_actions_manager.undo_stack)
+    context.menus[MENU]()
+    assert context.windows[plugin.WINDOW_ID].paths["wfn_n"] == path
+    assert len(host.edit_actions_manager.undo_stack) == steps == 3
+
+
+def test_two_analyzers_do_not_redraw_each_other(context):
+    context.menus[MENU]()
+    context.plotter.actors["esp_surface"] = object()
+    window = _load_formaldehyde(context)
+    window._apply_grid(gui.compute_grid(*window.wfns.values(), spacing=0.8, margin=3.0))
+    own = dict(window._overlay_actors)
+    assert own
+    # Another analyzer adds its surface and replaces it, as after each redraw.
+    for _ in range(3):
+        context.plotter.actors["esp_surface"] = object()
+        window.follow_host()
+        assert all(context.plotter.actors[n] is actor for n, actor in own.items())
+    # Its own surface is still restored after a redraw by the host.
+    context.draw_molecule_3d(context.current_molecule)
+    window.follow_host()
+    assert set(own) <= set(context.plotter.actors)
+    window.close()
+
+
+def test_other_file_of_the_host_hides_the_result(context, monkeypatch, tmp_path):
+    window = _load_formaldehyde(context)
+    window._apply_grid(gui.compute_grid(*window.wfns.values(), spacing=0.8, margin=3.0))
+    assert "fukui_pos" in context.plotter.actors
+
+    # A project saved under a name is no other wavefunction file, nor is a file here.
+    for path in (str(tmp_path / "h2co.pmeprj"), window.paths["wfn_plus"]):
+        context.project = path
+        window.follow_host()
+        assert "fukui_pos" in context.plotter.actors
+
+    # The same geometry, but another file, for example of another functional.
+    other = tmp_path / "h2co_pbe.wfn"
+    with open(window.paths["wfn_n"], "rb") as handle:
+        other.write_bytes(handle.read())
+    context.project = str(other)
+    window.follow_host()
+    assert "fukui_pos" not in context.plotter.actors
+    assert "h2co_pbe.wfn" in window.status.text()
+    assert "belong to h2co_n.wfn" in window.status.text()
+    assert not window.export_button.isEnabled()
+    window.isovalue_spin.setValue(0.004)
+    assert "fukui_pos" not in context.plotter.actors
+    assert window.grid is not None
+
+    # The menu offers the file; it may be the anion, so it is never loaded silently.
+    answers = [gui.QMessageBox.StandardButton.No, gui.QMessageBox.StandardButton.Yes]
+    asked = []
+    monkeypatch.setattr(
+        gui.QMessageBox, "question", lambda *a: asked.append(a[2]) or answers.pop(0)
+    )
+    context.menus[MENU]()
+    assert window.paths["wfn_n"].endswith("h2co_n.wfn")
+    assert window.grid is not None
+    context.menus[MENU]()
+    assert window.paths["wfn_n"] == str(other)
+    assert len(asked) == 2
+    assert "h2co_pbe.wfn" in asked[0]
+    context.menus[MENU]()  # now it is one of the files
+    assert len(asked) == 2
+    window.close()
+
+
+def test_result_returns_with_its_file(context, tmp_path):
+    window = _load_formaldehyde(context)
+    context.project = window.paths["wfn_n"]
+    window._apply_grid(gui.compute_grid(*window.wfns.values(), spacing=0.8, margin=3.0))
+    context.project = str(tmp_path / "other.wfx")
+    window.follow_host()
+    assert "fukui_pos" not in context.plotter.actors
+    context.project = window.paths["wfn_n"]
+    window.follow_host()
+    assert "fukui_pos" in context.plotter.actors
+    assert window.export_button.isEnabled()
+    window.close()
+
+
+def test_closing_does_not_wait_for_a_busy_worker(context, qapp, monkeypatch):
+    import threading
+    import time
+
+    monkeypatch.setattr(gui, "_STOP_WAIT_MS", 50, raising=False)
+    started, release = threading.Event(), threading.Event()
+
+    def busy(*_args, **_kwargs):
+        started.set()
+        release.wait(5)
+        raise ValueError("late")
+
+    shown = []
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: shown.append(a[-1]))
+    monkeypatch.setattr(gui, "compute_grid", busy)
+    window = _load_formaldehyde(context)
+    window.calculate()
+    worker = window._worker
+    assert started.wait(10)
+    begin = time.monotonic()
+    window.close()
+    assert time.monotonic() - begin < 2.0
+    assert worker.isRunning()
+    release.set()
+    assert worker.wait(10000)
+    for _ in range(5):
+        qapp.processEvents()
+    assert shown == []
+
+
+def test_isovalue_above_every_value_is_explained(context):
+    window = _load_formaldehyde(context)
+    window._apply_grid(gui.compute_grid(*window.wfns.values(), spacing=0.8, margin=3.0))
+    assert "No surface" not in window.warning_label.text()
+    window.isovalue_spin.setValue(window.isovalue_spin.maximum())
+    assert "No surface at ±" in window.warning_label.text()
+    assert "largest value on the grid is" in window.warning_label.text()
+    window.close()
+
+
+def test_enter_in_a_number_field_presses_no_button(context, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    opened = []
+    monkeypatch.setattr(
+        gui.QFileDialog,
+        "getOpenFileName",
+        lambda *_a, **_k: opened.append(1) or ("", ""),
+    )
+    context.menus[MENU]()
+    window = context.windows[plugin.WINDOW_ID]
+    QTest.keyClick(window.spacing_spin, Qt.Key.Key_Return)
+    assert opened == []
+    window.close()
+
+
+def test_project_settings_do_not_become_the_defaults(context, monkeypatch):
+    saved = []
+    monkeypatch.setattr(
+        settings, "save_settings", lambda values: saved.append(dict(values)) or True
+    )
+    context.menus[MENU]()
+    window = context.windows[plugin.WINDOW_ID]
+    default = window.settings["spacing"]
+    path = os.path.join(FOLDER, "h2co_n.wfn")
+    project = {"settings": {**window.settings, "spacing": 0.45, "opacity": 0.35}}
+    window.restore({"wfn_n": path}, project)
+    window.save_settings()
+    assert saved == []
+    assert context.modified == 0  # opening a project does not change it
+
+    window.isovalue_spin.setValue(0.008)
+    assert context.modified == 1
+    window.close()
+    assert len(saved) == 1
+    assert saved[0]["isovalue"] == 0.008
+    assert saved[0]["spacing"] == default
+    assert saved[0]["opacity"] == settings.DEFAULTS["opacity"]
+
+
+def _formaldehyde_project(context):
+    """Return the saved state of a calculation, with the window closed again."""
+    window = _load_formaldehyde(context)
+    window._apply_grid(gui.compute_grid(*window.wfns.values(), spacing=0.8, margin=3.0))
+    state = context.save()
+    window.close()
+    return state
+
+
+def test_choosing_the_missing_file_keeps_the_table(context, qapp):
+    state = _formaldehyde_project(context)
+    path = state["wfn_n"]
+    for slot in ("wfn_n", "wfn_plus", "wfn_minus"):
+        state[slot] = "D:\\gone\\" + os.path.basename(state[slot])
+    context.load(state)
+    qapp.processEvents()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.file_labels["wfn_n"].text() == "h2co_n.wfn (not found)"
+    rows = window.table.rowCount()
+    assert rows == 5
+    assert window.load_file("wfn_n", path)
+    assert window.table.rowCount() == rows
+    assert window.export_button.isEnabled()
+    assert window.paths["wfn_plus"] == state["wfn_plus"]
+    assert window.state_for_project()["condensed"] == state["condensed"]
+
+    # Another neutral molecule does remove it.
+    assert window.load_file("wfn_n", os.path.join(FOLDER, "benzene.wfn"))
+    assert window.table.rowCount() == 0
+    window.close()
+
+
+def test_entry_without_its_files_survives_saving(context, qapp, tmp_path, monkeypatch):
+    missing = {"wfn_n": "D:\\gone\\h2co_n.wfn", "settings": {"spacing": 0.3}}
+    context.load(missing)
+    qapp.processEvents()
+    assert context.messages[-1].endswith(": h2co_n.wfn was not found.")
+    assert context.save() == missing
+    for reset in context.resets:  # a new document
+        reset()
+    assert context.save() == {}
+
+    # The same for a file that is there but cannot be read.
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *_a: None)
+    state = _formaldehyde_project(context)
+    broken = tmp_path / "h2co_n.wfn"
+    broken.write_text("broken", encoding="utf-8")
+    state["wfn_n"] = str(broken)
+    context.load(state)
+    qapp.processEvents()
+    assert context.save() == state
+
+
+def test_copied_project_uses_the_files_beside_it(context, qapp, tmp_path):
+    import shutil
+
+    original = os.path.join(FOLDER, "h2co_n.wfn")
+    copy = tmp_path / "h2co_n.wfn"
+    shutil.copy(original, copy)
+    context.project = str(tmp_path / "h2co.pmeprj")
+    context.load({"wfn_n": original, "settings": {}})
+    qapp.processEvents()
+    assert context.windows[plugin.WINDOW_ID].paths["wfn_n"] == str(copy)

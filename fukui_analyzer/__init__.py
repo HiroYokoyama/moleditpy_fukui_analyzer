@@ -39,7 +39,12 @@ def _current_wfn_file(context):
 
 
 def _open_window(context, auto_load=False):
-    """Show the window, reusing an open one."""
+    """Show the window, reusing an open one.
+
+    With *auto_load*, the file that MoleditPy shows is loaded as N into an empty
+    window. Into a window with files it is only offered, as it may be the anion or
+    the cation of the set.
+    """
     from .gui import FukuiDialog, discard
 
     window = context.get_window(WINDOW_ID)
@@ -56,19 +61,24 @@ def _open_window(context, auto_load=False):
     window.show()
     window.raise_()
     window.activateWindow()
-    if auto_load and not window.paths.get("wfn_n"):
-        current = _current_wfn_file(context)
-        if current:
+    current = _current_wfn_file(context) if auto_load else None
+    if current and not window.has_file(current):
+        if any(window.paths.values()):
+            window.offer_file(current)
+        else:
             window.load_file("wfn_n", current)
     return window
 
 
 def _find_file(path, project):
-    """Return *path*, or a file of the same name beside *project*, or None."""
+    """Return a file of the name of *path* beside *project*, else *path*, or None.
+
+    The one beside the project comes first, so that a copied project uses its copies.
+    """
     if not isinstance(path, str) or not path:
         return None
     beside = os.path.join(os.path.dirname(project or ""), ntpath.basename(path))
-    for candidate in (path, beside if project else ""):
+    for candidate in (beside if project else "", path):
         if candidate and os.path.isfile(candidate):
             return candidate
     return None
@@ -77,9 +87,12 @@ def _find_file(path, project):
 def initialize(context):
     """Register the menu entry, project save/load handlers, and reset handler."""
 
+    unread = {}  # entry of the open project whose N file was not found
+
     def handle_reset():
         window = context.get_window(WINDOW_ID)
         try:
+            unread.clear()
             if window is not None and not window.opening:
                 window.close()
         except RuntimeError as exc:
@@ -90,9 +103,10 @@ def initialize(context):
     def save_state():
         window = context.get_window(WINDOW_ID)
         try:
-            return window.state_for_project() if window is not None else {}
+            state = window.state_for_project() if window is not None else {}
         except RuntimeError:
-            return {}
+            state = {}
+        return state or dict(unread)
 
     def load_state(state):
         if not isinstance(state, dict) or not state.get("wfn_n"):
@@ -111,8 +125,10 @@ def initialize(context):
         if not paths.get("wfn_n"):
             return
         if state.get("condensed") is None and not os.path.isfile(paths["wfn_n"]):
+            unread.update(state)  # saving the project again must not lose it
             context.show_status_message(
-                f"Fukui Function Analyzer: {os.path.basename(paths['wfn_n'])} was not found."
+                "Fukui Function Analyzer: "
+                f"{ntpath.basename(paths['wfn_n'])} was not found."
             )
             return
         _open_window(context).restore(paths, state)
