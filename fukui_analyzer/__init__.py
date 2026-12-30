@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "Fukui Function Analyzer"
-PLUGIN_VERSION = "0.1.7"
+PLUGIN_VERSION = "0.1.8"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Fukui function (f+, f-, f0) and dual descriptor (Delta f) analysis from "
