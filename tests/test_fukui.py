@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import gzip
 import os
 import re
 
@@ -26,7 +27,12 @@ from fukui_analyzer.fukui import (
     validate_wavefunctions,
     write_cube,
 )
-from fukui_analyzer.wavefunction import BOHR_TO_ANGSTROM, Wavefunction, read_wfn
+from fukui_analyzer.wavefunction import (
+    BOHR_TO_ANGSTROM,
+    Wavefunction,
+    parse_wfn,
+    read_wfn,
+)
 
 FOLDER = os.path.join(os.path.dirname(__file__), "sample_outputs")
 
@@ -810,7 +816,15 @@ def test_small_negative_natural_occupations_are_accepted():
 
     with pytest.raises(ValueError, match=r"expected \+1"):
         validate_wavefunctions(wfn_n, wfn_plus=wfn_minus)
-    wfn_n.occupations[-1] = -0.11
+    assert consistency_warnings(wfn_n, wfn_plus, wfn_minus) == []
+
+    # UMP2 of the pyridine cation reaches -0.25 with a whole number of electrons.
+    wfn_minus.occupations[[0, -1]] += (0.25, -0.25)
+    validate_wavefunctions(wfn_n, wfn_plus, wfn_minus)
+    (note,) = consistency_warnings(wfn_n, wfn_plus, wfn_minus)
+    assert "N\N{MINUS SIGN}1 file has a natural occupation of -0.25" in note
+
+    wfn_n.occupations[-1] = -0.51
     with pytest.raises(ValueError, match="negative orbital occupation"):
         validate_wavefunctions(wfn_n, wfn_plus)
 
@@ -841,6 +855,32 @@ def test_formaldehyde_agrees_with_multiwfn():
         (12, 15, 9): (0.00304563, 0.00173285),
         (8, 12, 20): (0.00530419, 0.017528),
         (10, 18, 24): (0.00107612, 0.00205803),
+    }
+    for index, (plus, minus) in points.items():
+        assert grid.fields["f_plus"][index] == pytest.approx(plus, abs=1e-7)
+        assert grid.fields["f_minus"][index] == pytest.approx(minus, abs=1e-7)
+
+
+def test_mp2_densities_agree_with_multiwfn():
+    """Formaldehyde, relaxed MP2/6-31+G(d) densities from Gaussian; Multiwfn as above."""
+    wfns = []
+    for state in ("n", "plus", "minus"):
+        path = os.path.join(FOLDER, f"h2co_mp2_{state}.wfn.gz")
+        with gzip.open(path, "rt") as handle:
+            wfns.append(parse_wfn(handle.read()))
+    assert min(wfn.occupations.min() for wfn in wfns) < 0  # natural orbitals
+    grid = compute_grid(*wfns, spacing=0.4, margin=4.0)
+    reference = {
+        "f_plus": [0.39320, 0.30974, 0.14853, 0.14853],
+        "f_minus": [0.17347, 0.48236, 0.17208, 0.17208],
+    }
+    for key, values in reference.items():
+        assert grid.condensed[key] == pytest.approx(values, abs=2e-5)
+    points = {
+        (10, 15, 15): (-0.00455019, -0.00151711),
+        (12, 15, 9): (0.00319093, 0.00159046),
+        (8, 12, 20): (0.00597239, 0.0182624),
+        (10, 18, 24): (0.00119218, 0.00222876),
     }
     for index, (plus, minus) in points.items():
         assert grid.fields["f_plus"][index] == pytest.approx(plus, abs=1e-7)

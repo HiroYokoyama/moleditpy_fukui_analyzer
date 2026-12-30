@@ -96,7 +96,10 @@ _QUAD_CHUNK_SIZE = 4096
 #: Lowest accepted orbital occupation. Natural orbitals of a relaxed MP2 (or
 #: other non-variational) density have small negative occupations; they belong
 #: to the density and are used as they are.
-MIN_OCCUPATION = -0.1
+#: Spin-contaminated UMP2 densities reach about -0.25; far below, the file is wrong.
+MIN_OCCUPATION = -0.5
+#: A lower occupation than this one gets a note; it is still used unchanged.
+_UNUSUAL_OCCUPATION = -0.1
 
 QUANTITY_ORDER = ("f_plus", "f_minus", "f_zero", "dual")
 
@@ -197,8 +200,20 @@ def validate_wavefunction(wfn: Wavefunction, label: str = "Wavefunction") -> Non
             raise ValueError(f"{label} wavefunction has a {name} center out of range.")
 
 
+def _occupation_note(wfn: Wavefunction, label: str) -> str:
+    """Say that the file holds an unusually negative occupation, or return ""."""
+    lowest = float(wfn.occupations.min(initial=0.0))
+    if lowest >= _UNUSUAL_OCCUPATION:
+        return ""
+    return (
+        f"The {label} file has a natural occupation of {lowest:.2f}. That is typical "
+        "of a relaxed density of a spin-contaminated reference such as UHF, so the "
+        "density may be poor."
+    )
+
+
 def missing_electrons_note(wfn: Wavefunction, label: str) -> str:
-    """Say that occupied orbitals are missing in the file, or return "".
+    """Say why the density of the file is doubtful, or return "".
 
     ORCA's orca_2aim, for one, leaves out natural orbitals of a CASSCF density.
     """
@@ -215,7 +230,7 @@ def missing_electrons_note(wfn: Wavefunction, label: str) -> str:
             f"The orbitals of the {label} file hold {total:.2f} electrons, not a "
             "whole number: occupied orbitals may be missing."
         )
-    return ""
+    return _occupation_note(wfn, label)
 
 
 def validate_wavefunctions(
