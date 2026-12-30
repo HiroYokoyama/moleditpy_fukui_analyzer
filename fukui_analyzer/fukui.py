@@ -266,6 +266,18 @@ def validate_wavefunctions(
                 missing_electrons_note(wfn_n, "N"),
                 missing_electrons_note(other, label),
             )
+            valence_diff = other.electrons - wfn_n.electrons
+            if (
+                bool(len(other.core_exponents)) != bool(len(wfn_n.core_exponents))
+                and abs(valence_diff - expected) <= 0.1
+            ):
+                having = label if len(other.core_exponents) else "N"
+                raise ValueError(
+                    f"Only the {having} file has the density of the core electrons "
+                    "that the effective core potential replaces. Use the same kind of "
+                    "file for N and "
+                    f"{label}: .wfx with the core density for both, or .wfn for both."
+                )
             message = (
                 f"{label} wavefunction has {electron_diff:+.2f} electrons "
                 f"relative to N, expected {expected:+.0f}."
@@ -368,6 +380,7 @@ def becke_weights(
     charges: np.ndarray | None = None,
     a_matrix: np.ndarray | None = None,
     r_ab: np.ndarray | None = None,
+    check_cancel=None,
 ) -> np.ndarray:
     """Compute Becke fuzzy atomic partitioning weights w_A(r) of shape (M, n_atoms).
 
@@ -411,6 +424,7 @@ def becke_weights(
             charges=act_charges,
             a_matrix=act_a,
             r_ab=act_r,
+            check_cancel=check_cancel,
         )
         out = np.zeros((n_points, n_atoms), dtype=float)
         out[:, active_idx] = act_weights
@@ -427,6 +441,8 @@ def becke_weights(
     cell = np.ones((n_points, n_atoms), dtype=float)
 
     for i in range(n_atoms):
+        if check_cancel is not None:
+            check_cancel()  # the pairs of a large molecule take seconds
         for j in range(i + 1, n_atoms):
             dist = r_ab[i, j]
             if dist <= 1e-12:
@@ -597,6 +613,7 @@ def _integrate_becke_condensed(
                 charges=active_charges,
                 a_matrix=a_matrix,
                 r_ab=r_ab,
+                check_cancel=check_cancel,
             )[:, local_idx]
             mask = w_becke > _BECKE_WEIGHT_CUTOFF
             if not np.any(mask):
@@ -947,6 +964,15 @@ def reaches_grid_edge(grid: FukuiGrid, quantity: str, isovalue: float) -> bool:
     )
 
 
+def no_surface_note(grid: FukuiGrid, quantity: str, isovalue: float) -> str:
+    """Say that *quantity* reaches the isovalue nowhere on the grid, or return ""."""
+    largest = float(np.abs(grid.fields[quantity]).max(initial=0.0))
+    iso = abs(float(isovalue))
+    if largest >= iso:
+        return ""
+    return f"No surface at ±{iso:g}: the largest value on the grid is {largest:.2g}."
+
+
 def isosurface_meshes(
     grid: FukuiGrid,
     quantity: str,
@@ -1004,8 +1030,6 @@ def format_condensed_csv(
     *,
     plugin_version: str = "",
     paths: dict[str, str] | None = None,
-    spacing: float | None = None,
-    margin: float | None = None,
     warnings: list[str] | None = None,
 ) -> str:
     """Format condensed atomic Fukui indices as CSV with `#` header comments."""
@@ -1016,10 +1040,9 @@ def format_condensed_csv(
         for label, key in (("N", "wfn_n"), ("N+1", "wfn_plus"), ("N-1", "wfn_minus")):
             if paths.get(key):
                 buf.write(f"# {label}: {ntpath.basename(paths[key])}\n")
-    if spacing is not None:
-        buf.write(f"# Grid spacing (bohr): {spacing:g}\n")
-    if margin is not None:
-        buf.write(f"# Grid margin (bohr): {margin:g}\n")
+    buf.write(
+        "# Becke partition with Bragg-Slater radii, integrated on atom-centered grids\n"
+    )
     for message in warnings or ():
         buf.write(f"# Warning: {message}\n")
     if integrals:
@@ -1063,7 +1086,10 @@ def write_cube(
     version_tag = f" v{plugin_version}" if plugin_version else ""
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(f"Fukui Function Analyzer{version_tag} - {quantity}\n")
-        handle.write("Real-space Fukui descriptor in atomic units (bohr, e/bohr^3)\n")
+        handle.write(
+            f"Atomic units; integral on this grid {values.sum() * dx * dy * dz:.4f}"
+            f", over all space {grid.integrals[quantity]:.4f}\n"
+        )
         handle.write(
             f"{n_atoms:5d}{origin[0]:12.6f}{origin[1]:12.6f}{origin[2]:12.6f}\n"
         )
