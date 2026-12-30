@@ -100,6 +100,9 @@ MIN_OCCUPATION = -0.1
 
 QUANTITY_ORDER = ("f_plus", "f_minus", "f_zero", "dual")
 
+#: Largest distance of an electron count from a whole or the stated number.
+_WHOLE_ELECTRONS = 0.05
+
 #: Relative tolerance for equal primitive exponents: .wfn files print 8 digits.
 _EXPONENT_RTOL = 1e-5
 
@@ -194,6 +197,27 @@ def validate_wavefunction(wfn: Wavefunction, label: str = "Wavefunction") -> Non
             raise ValueError(f"{label} wavefunction has a {name} center out of range.")
 
 
+def missing_electrons_note(wfn: Wavefunction, label: str) -> str:
+    """Say that occupied orbitals are missing in the file, or return "".
+
+    ORCA's orca_2aim, for one, leaves out natural orbitals of a CASSCF density.
+    """
+    total = wfn.electrons
+    if wfn.alpha_electrons is not None and wfn.beta_electrons is not None:
+        stated = wfn.alpha_electrons + wfn.beta_electrons
+        if abs(total - stated) > _WHOLE_ELECTRONS:
+            return (
+                f"The orbitals of the {label} file hold {total:.2f} electrons, but "
+                f"the file states {stated:g}: occupied orbitals are missing."
+            )
+    if abs(total - round(total)) > _WHOLE_ELECTRONS:
+        return (
+            f"The orbitals of the {label} file hold {total:.2f} electrons, not a "
+            "whole number: occupied orbitals may be missing."
+        )
+    return ""
+
+
 def validate_wavefunctions(
     wfn_n: Wavefunction,
     wfn_plus: Wavefunction | None = None,
@@ -238,10 +262,15 @@ def validate_wavefunctions(
         # of slack is ample for file rounding while still catching a
         # wrong charge state.
         if abs(electron_diff - expected) > 0.1:
-            raise ValueError(
+            notes = (
+                missing_electrons_note(wfn_n, "N"),
+                missing_electrons_note(other, label),
+            )
+            message = (
                 f"{label} wavefunction has {electron_diff:+.2f} electrons "
                 f"relative to N, expected {expected:+.0f}."
             )
+            raise ValueError(" ".join((message, *filter(None, notes))))
         diff = np.linalg.norm(other.coords - wfn_n.coords, axis=1)
         max_diff = float(diff.max(initial=0.0))
         if max_diff > tolerance:
@@ -289,12 +318,13 @@ def consistency_warnings(
     the functional nor the program settings, so equal files here do not prove that
     the levels are the same. Nothing is refused: the results stay those of the files.
     """
-    messages = []
+    messages = [missing_electrons_note(wfn_n, "N")]
     mult_n = _multiplicity(wfn_n)
     method_n = _ORCA_METHOD.search(wfn_n.title or "")
     for label, other in (("N+1", wfn_plus), ("N\N{MINUS SIGN}1", wfn_minus)):
         if other is None:
             continue
+        messages.append(missing_electrons_note(other, label))
         if not _same_basis(wfn_n, other):
             messages.append(
                 f"The {label} file has another basis set than the N file; the "
@@ -312,7 +342,7 @@ def consistency_warnings(
                 f"Spin multiplicity {mult_n} for N but {mult} for {label}: "
                 "the states differ by more than the one electron added or removed."
             )
-    return messages
+    return [message for message in messages if message]
 
 
 def _becke_a_matrix(symbols: list[str]) -> np.ndarray:
@@ -900,8 +930,8 @@ def compute_grid(
 def sum_rule_warnings(integrals: dict[str, float]) -> list[str]:
     """Report sums over the atoms that miss the exact value of 1."""
     return [
-        f"The condensed {label} values add up to {integrals[key]:.4f} instead of 1; "
-        "the numerical integration is not accurate enough for this molecule."
+        f"The condensed {label} values add up to {integrals[key]:.4f} instead of 1: "
+        "the integration or the electron counts of the files are not accurate."
         for key, label in (("f_plus", "f⁺"), ("f_minus", "f⁻"))
         if key in integrals and abs(integrals[key] - 1.0) > SUM_WARNING
     ]

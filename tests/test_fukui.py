@@ -19,6 +19,7 @@ from fukui_analyzer.fukui import (
     consistency_warnings,
     format_condensed_csv,
     isosurface_meshes,
+    missing_electrons_note,
     reaches_grid_edge,
     sum_rule_warnings,
     validate_wavefunctions,
@@ -918,3 +919,25 @@ def test_impossible_spin_change_is_reported():
     validate_wavefunctions(wfn_n, wfn_minus=quartet)
     (message,) = consistency_warnings(wfn_n, None, quartet)
     assert "multiplicity 1 for N but 4" in message
+
+
+def test_missing_orbitals_are_reported():
+    """Occupations as in a file without the weakly occupied natural orbitals."""
+    wfn_n, wfn_plus, wfn_minus = _formaldehyde()
+    assert missing_electrons_note(wfn_n, "N") == ""
+    for wfn in (wfn_n, wfn_plus, wfn_minus):
+        wfn.occupations = wfn.occupations.copy()
+        wfn.occupations[7] -= 0.37
+    messages = consistency_warnings(wfn_n, wfn_plus, wfn_minus)
+    assert len(messages) == 3
+    assert "15.63 electrons, not a whole number" in messages[0]
+
+    # Only one incomplete file: the count is refused, and the reason is given.
+    with pytest.raises(ValueError, match=r"\+0\.63 electrons.*orbitals may be missing"):
+        validate_wavefunctions(_formaldehyde()[0], wfn_plus)
+
+    # A .wfx file states the number of electrons, so a whole orbital is noticed too.
+    wfn_n.occupations[7] = 0.0
+    wfn_n.alpha_electrons = wfn_n.beta_electrons = 8
+    note = missing_electrons_note(wfn_n, "N")
+    assert "15.00 electrons" in note and "states 16" in note
