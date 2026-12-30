@@ -39,8 +39,11 @@ from .fukui import (
     FukuiGrid,
     GeometryMismatchError,
     compute_grid,
+    consistency_warnings,
     format_condensed_csv,
     isosurface_meshes,
+    reaches_grid_edge,
+    sum_rule_warnings,
     validate_wavefunction,
     validate_wavefunctions,
     write_cube,
@@ -56,6 +59,9 @@ _HOST_MARKS = (
 )
 _POLL_MS = 250
 _WFN_FILTER = "Wavefunction Files (*.wfn *.wfx);;All Files (*)"
+#: Part of a quantity outside the grid from which the status line mentions it.
+_OUTSIDE_SHOWN = 0.01
+_SHORT_LABELS = {"f_plus": "f⁺", "f_minus": "f⁻", "f_zero": "f⁰", "dual": "Δf"}
 _TABLE_HEADERS = ("Atom", "f⁺", "f⁻", "f⁰", "Δf")
 
 
@@ -275,6 +281,7 @@ class FukuiDialog(QDialog):
         self.opening = False
         self.wfns = {"wfn_n": None, "wfn_plus": None, "wfn_minus": None}
         self.paths = {"wfn_n": "", "wfn_plus": "", "wfn_minus": ""}
+        self._file_warnings: list[str] = []  # differences between the loaded files
         self._digests = {}  # slot -> content digest of the file it was read from
         self.grid: FukuiGrid | None = None
         self._restored_condensed: dict[str, list[float]] | None = None
@@ -436,6 +443,11 @@ class FukuiDialog(QDialog):
         )
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.warning_label = QLabel("")
+        self.warning_label.setWordWrap(True)
+        self.warning_label.setStyleSheet("color: #b26a00;")
+        self.warning_label.hide()
+        layout.addWidget(self.warning_label)
 
         bottom = QHBoxLayout()
         bottom.addStretch(1)
@@ -489,6 +501,40 @@ class FukuiDialog(QDialog):
                 if ready
                 else "Load N and at least one of N+1 or N−1 wavefunction files."
             )
+
+    def _check_consistency(self):
+        """Note differences in basis set, method or spin between the loaded files."""
+        self._file_warnings = (
+            []
+            if self.wfns["wfn_n"] is None
+            else consistency_warnings(
+                self.wfns["wfn_n"], self.wfns["wfn_plus"], self.wfns["wfn_minus"]
+            )
+        )
+        self._update_warnings()
+
+    def _result_warnings(self):
+        """Return the warnings that also belong to the exported table."""
+        integrals = (
+            self._restored_integrals if self.grid is None else self.grid.integrals
+        )
+        return [*self._file_warnings, *sum_rule_warnings(integrals or {})]
+
+    def _update_warnings(self):
+        """Show what makes the results or the drawn isosurface doubtful."""
+        messages = self._result_warnings()
+        qty = self.settings["quantity"]
+        if (
+            self.grid is not None
+            and qty in self.grid.fields
+            and reaches_grid_edge(self.grid, qty, self.settings["isovalue"])
+        ):
+            messages.append(
+                "The isosurface reaches the edge of the grid and is cut there. "
+                "Increase the margin or the isovalue."
+            )
+        self.warning_label.setText("\n".join(messages))
+        self.warning_label.setVisible(bool(messages))
 
     def _on_grid_param_changed(self, key, value):
         was_stale = self._results_stale()
@@ -592,6 +638,7 @@ class FukuiDialog(QDialog):
         self._result_params = None
         self._result_digests = {}
         self._moved = False
+        self._check_consistency()
         self.table.setRowCount(0)
         try:
             self.clear_overlay()
@@ -994,6 +1041,15 @@ class FukuiDialog(QDialog):
         for key in QUANTITY_ORDER:
             if key in integrals:
                 parts.append(f"{labels[key]} = {integrals[key]:.4f}")
+        # The integrals are those over all space, not over the grid.
+        outside = {} if self.grid is None else self.grid.metadata.get("outside", {})
+        cut = [
+            f"{100 * outside[key]:.0f} % of {_SHORT_LABELS[key]}"
+            for key in ("f_plus", "f_minus")
+            if outside.get(key, 0.0) >= _OUTSIDE_SHOWN
+        ]
+        if cut:
+            parts.append(f"Outside the grid: {', '.join(cut)}")
         self.status.setText(" | ".join(parts))
 
     def export_cube(self):
@@ -1113,6 +1169,7 @@ class FukuiDialog(QDialog):
                 paths=paths_snapshot,
                 spacing=result_params[0] if result_params else None,
                 margin=result_params[1] if result_params else None,
+                warnings=self._result_warnings(),
             )
             try:
                 with open(path, "w", encoding="utf-8", newline="") as handle:
@@ -1170,6 +1227,7 @@ class FukuiDialog(QDialog):
 
     def draw(self, *_args):
         """Draw the positive and negative isosurface lobes for the selected quantity."""
+        self._update_warnings()
         plotter = self.context.plotter
         if self.grid is None or plotter is None:
             return
@@ -1444,6 +1502,7 @@ class FukuiDialog(QDialog):
                     self._restored_condensed,
                 )
                 self._restore_current_status()
+                self._update_warnings()
 
         # The project keeps its own molecule; the files may hold another one.
         if self._molecule is not None:

@@ -12,6 +12,7 @@ import logging
 import math
 import ntpath
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -80,6 +81,16 @@ _QUAD_CORE_AZIMUTHAL = 12
 _QUAD_FAR_POLAR = 12
 _QUAD_FAR_AZIMUTHAL = 24
 _BECKE_WEIGHT_CUTOFF = 1e-14
+
+#: The sum over the atoms is known: the difference of the electron counts. Where the
+#: default grid misses it by more than this, finer (polar, azimuthal) grids follow.
+#: Narrow cells need them, such as that of a metal between two rings.
+_SUM_TOLERANCE = 2e-4
+_QUAD_REFINED = ((24, 48), (40, 80))
+_ATOM_TOLERANCE = 2e-5  # atoms that change less keep the value of the last grid
+
+#: Deviation of a sum of condensed values that is reported to the user.
+SUM_WARNING = 0.002
 _QUAD_CHUNK_SIZE = 4096
 
 #: Lowest accepted orbital occupation. Natural orbitals of a relaxed MP2 (or
@@ -88,6 +99,12 @@ _QUAD_CHUNK_SIZE = 4096
 MIN_OCCUPATION = -0.1
 
 QUANTITY_ORDER = ("f_plus", "f_minus", "f_zero", "dual")
+
+#: Relative tolerance for equal primitive exponents: .wfn files print 8 digits.
+_EXPONENT_RTOL = 1e-5
+
+#: Method field of the title that ORCA's orca_2aim writes ("HFGTO", "DFGTO", ...).
+_ORCA_METHOD = re.compile(r"Run Type\s+\S+\s+Method\s+(\S+)\s+Basis Set")
 
 
 class GeometryMismatchError(ValueError):
@@ -234,6 +251,70 @@ def validate_wavefunctions(
             )
 
 
+def _basis_shells(wfn: Wavefunction) -> np.ndarray:
+    """Return the distinct (center, angular momentum, exponent) rows, sorted."""
+    rows = np.column_stack([wfn.centers, wfn.powers.sum(axis=1), wfn.exponents])
+    return np.unique(rows.astype(float), axis=0)
+
+
+def _same_basis(first: Wavefunction, second: Wavefunction) -> bool:
+    a, b = _basis_shells(first), _basis_shells(second)
+    return (
+        a.shape == b.shape
+        and np.array_equal(a[:, :2], b[:, :2])
+        and np.allclose(a[:, 2], b[:, 2], rtol=_EXPONENT_RTOL, atol=0.0)
+    )
+
+
+def _multiplicity(wfn: Wavefunction) -> int | None:
+    """Return 2 M_S + 1 of the occupations, or None if the file does not tell."""
+    parts = wfn.spin_occupations()
+    if parts is None:
+        return None
+    unpaired = abs(float(parts[0].sum() - parts[1].sum()))
+    if abs(unpaired - round(unpaired)) > 0.01:
+        return None
+    return round(unpaired) + 1
+
+
+def consistency_warnings(
+    wfn_n: Wavefunction,
+    wfn_plus: Wavefunction | None = None,
+    wfn_minus: Wavefunction | None = None,
+) -> list[str]:
+    """Describe differences between the states that make the results doubtful.
+
+    A Fukui function is a difference of densities at one level of theory, and one
+    electron changes the number of unpaired electrons by one. The files name neither
+    the functional nor the program settings, so equal files here do not prove that
+    the levels are the same. Nothing is refused: the results stay those of the files.
+    """
+    messages = []
+    mult_n = _multiplicity(wfn_n)
+    method_n = _ORCA_METHOD.search(wfn_n.title or "")
+    for label, other in (("N+1", wfn_plus), ("N\N{MINUS SIGN}1", wfn_minus)):
+        if other is None:
+            continue
+        if not _same_basis(wfn_n, other):
+            messages.append(
+                f"The {label} file has another basis set than the N file; the "
+                "results contain the difference between the basis sets."
+            )
+        method = _ORCA_METHOD.search(other.title or "")
+        if method_n and method and method_n[1] != method[1]:
+            messages.append(
+                f"The {label} file comes from another method ({method[1]}) than "
+                f"the N file ({method_n[1]})."
+            )
+        mult = _multiplicity(other)
+        if None not in (mult_n, mult) and abs(mult - mult_n) != 1:
+            messages.append(
+                f"Spin multiplicity {mult_n} for N but {mult} for {label}: "
+                "the states differ by more than the one electron added or removed."
+            )
+    return messages
+
+
 def _becke_a_matrix(symbols: list[str]) -> np.ndarray:
     """Compute Becke heteroatomic size-adjustment matrix a_AB (n_atoms, n_atoms)."""
     radii = np.array(
@@ -377,6 +458,10 @@ def _integrate_becke_condensed(
     progress=None,
     check_cancel=None,
     max_workers: int | None = None,
+    box: tuple[np.ndarray, np.ndarray] | None = None,
+    outside: dict[str, np.ndarray] | None = None,
+    atoms: list[int] | None = None,
+    stage: str = "Integrating condensed atomic Fukui indices",
 ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
     """Integrate condensed atomic Fukui indices and sum rules via Becke quadrature.
 
@@ -384,6 +469,10 @@ def _integrate_becke_condensed(
     ``r = r_m * (1 + t) / (1 - t)`` (Becke 1988) paired with Gauss-Legendre
     polar x uniform azimuthal angular grids. Ghost atoms (``charge <= 0``)
     are excluded from quadrature centers and partitioning, receiving ``0.0``.
+
+    With *box* (lowest and highest corner in bohr), *outside* receives the integral
+    of each quantity over the space outside that box, for each atom. With *atoms*,
+    only these are integrated and the others are left at zero.
     """
     keys: list[str] = []
     if wfn_plus is not None:
@@ -430,7 +519,9 @@ def _integrate_becke_condensed(
         min(polar, _QUAD_FAR_POLAR), min(azimuthal, _QUAD_FAR_AZIMUTHAL)
     )
 
-    def eval_atom(local_idx: int) -> tuple[int, dict[str, float]]:
+    def eval_atom(
+        local_idx: int,
+    ) -> tuple[int, dict[str, float], dict[str, float]]:
         if check_cancel is not None:
             check_cancel()
         atom_idx = active_indices[local_idx]
@@ -456,8 +547,9 @@ def _integrate_becke_condensed(
             vol_list.append((wri * ri * ri) * ws)
 
         totals = {key: 0.0 for key in keys}
+        beyond = {key: 0.0 for key in keys}
         if not pts_list:
-            return atom_idx, totals
+            return atom_idx, totals, beyond
 
         pts = np.concatenate(pts_list)
         vol = np.concatenate(vol_list)
@@ -486,46 +578,60 @@ def _integrate_becke_condensed(
             rho_p = wfn_plus.density(pts_m) if wfn_plus is not None else None
             rho_m = wfn_minus.density(pts_m) if wfn_minus is not None else None
 
+            values = {}
             if rho_p is not None:
-                totals["f_plus"] += float(w_m @ (rho_p - rho_n))
+                values["f_plus"] = rho_p - rho_n
             if rho_m is not None:
-                totals["f_minus"] += float(w_m @ (rho_n - rho_m))
+                values["f_minus"] = rho_n - rho_m
             if rho_p is not None and rho_m is not None:
-                totals["f_zero"] += float(w_m @ (0.5 * (rho_p - rho_m)))
+                values["f_zero"] = 0.5 * (rho_p - rho_m)
+            for key, val in values.items():
+                totals[key] += float(w_m @ val)
+            if box is not None:
+                far = ((pts_m < box[0]) | (pts_m > box[1])).any(axis=1)
+                for key, val in values.items():
+                    beyond[key] += float(w_m[far] @ val[far])
 
-        if "dual" in totals:
-            totals["dual"] = totals["f_plus"] - totals["f_minus"]
-        return atom_idx, totals
+        for part in (totals, beyond):
+            if "dual" in part:
+                part["dual"] = part["f_plus"] - part["f_minus"]
+        return atom_idx, totals, beyond
 
-    n_active = len(active_indices)
+    def store(atom_idx, totals, beyond):
+        for key, val in totals.items():
+            condensed[key][atom_idx] = val
+        if outside is not None and box is not None:
+            for key, val in beyond.items():
+                outside.setdefault(key, np.zeros(n_atoms))[atom_idx] = val
+
+    wanted = [
+        k for k, idx in enumerate(active_indices) if atoms is None or idx in atoms
+    ]
+    n_active = len(wanted)
     workers = max_workers or max(1, min(os.cpu_count() or 1, 8, n_active))
     completed = 0
 
     if workers == 1:
-        for local_idx in range(n_active):
-            atom_idx, totals = eval_atom(local_idx)
-            for key, val in totals.items():
-                condensed[key][atom_idx] = val
+        for local_idx in wanted:
+            store(*eval_atom(local_idx))
             completed += 1
             if progress is not None:
                 progress(
-                    "Integrating condensed atomic Fukui indices",
+                    stage,
                     completed / n_active,
                 )
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(eval_atom, i) for i in range(n_active)]
+            futures = [pool.submit(eval_atom, i) for i in wanted]
             try:
                 for fut in futures:
                     if check_cancel is not None:
                         check_cancel()
-                    atom_idx, totals = fut.result()
-                    for key, val in totals.items():
-                        condensed[key][atom_idx] = val
+                    store(*fut.result())
                     completed += 1
                     if progress is not None:
                         progress(
-                            "Integrating condensed atomic Fukui indices",
+                            stage,
                             completed / n_active,
                         )
             except BaseException:
@@ -535,6 +641,54 @@ def _integrate_becke_condensed(
 
     integrals = {key: float(arr.sum()) for key, arr in condensed.items()}
     return condensed, integrals
+
+
+def _integrate_to_sum_rule(
+    wfn_n: Wavefunction,
+    wfn_plus: Wavefunction | None,
+    wfn_minus: Wavefunction | None,
+    first: tuple[int, int] = (_QUAD_POLAR, _QUAD_AZIMUTHAL),
+    **options,
+) -> tuple[dict[str, np.ndarray], dict[str, float], dict[str, np.ndarray]]:
+    """Integrate, with finer angular grids where the sum over the atoms is off.
+
+    Returns the condensed values, their sums and the parts outside ``options["box"]``.
+    """
+    wfns = (wfn_n, wfn_plus, wfn_minus)
+    expected = {}
+    if wfn_plus is not None:
+        expected["f_plus"] = wfn_plus.all_electrons - wfn_n.all_electrons
+    if wfn_minus is not None:
+        expected["f_minus"] = wfn_n.all_electrons - wfn_minus.all_electrons
+    outside: dict[str, np.ndarray] = {}
+    condensed, integrals = _integrate_becke_condensed(
+        *wfns, polar=first[0], azimuthal=first[1], outside=outside, **options
+    )
+    atoms = [i for i, charge in enumerate(wfn_n.charges) if float(charge) > 0.0]
+    for polar, azimuthal in _QUAD_REFINED:
+        if not atoms or all(
+            abs(integrals[key] - value) <= _SUM_TOLERANCE
+            for key, value in expected.items()
+        ):
+            break
+        finer_outside: dict[str, np.ndarray] = {}
+        finer, _ = _integrate_becke_condensed(
+            *wfns,
+            polar=polar,
+            azimuthal=azimuthal,
+            outside=finer_outside,
+            atoms=atoms,
+            stage="Refining condensed atomic Fukui indices",
+            **options,
+        )
+        change = np.max([abs(finer[key] - condensed[key]) for key in expected], axis=0)
+        for key in condensed:
+            condensed[key][atoms] = finer[key][atoms]
+            if key in finer_outside:
+                outside[key][atoms] = finer_outside[key][atoms]
+        integrals = {key: float(arr.sum()) for key, arr in condensed.items()}
+        atoms = [i for i in atoms if change[i] > _ATOM_TOLERANCE]
+    return condensed, integrals, outside
 
 
 def build_grid_axes(
@@ -711,13 +865,14 @@ def compute_grid(
     # Atom-centered Becke molecular quadrature for accurate condensed atomic
     # Fukui indices and sum-rule integrals (resolves nuclear cusps and diffuse
     # anion tails without Cartesian grid truncation error).
-    condensed, integrals = _integrate_becke_condensed(
+    condensed, integrals, outside = _integrate_to_sum_rule(
         wfn_n,
         wfn_plus,
         wfn_minus,
         progress=progress,
         check_cancel=check_cancel,
         max_workers=max_workers,
+        box=(origin, np.array([xs[-1], ys[-1], zs[-1]])),
     )
 
     return FukuiGrid(
@@ -735,8 +890,30 @@ def compute_grid(
         metadata={
             "cartesian_integrals": {
                 key: float(arr.sum() * dv) for key, arr in fields.items()
-            }
+            },
+            # Parts of the integrals that lie outside the Cartesian grid.
+            "outside": {key: float(arr.sum()) for key, arr in outside.items()},
         },
+    )
+
+
+def sum_rule_warnings(integrals: dict[str, float]) -> list[str]:
+    """Report sums over the atoms that miss the exact value of 1."""
+    return [
+        f"The condensed {label} values add up to {integrals[key]:.4f} instead of 1; "
+        "the numerical integration is not accurate enough for this molecule."
+        for key, label in (("f_plus", "f⁺"), ("f_minus", "f⁻"))
+        if key in integrals and abs(integrals[key] - 1.0) > SUM_WARNING
+    ]
+
+
+def reaches_grid_edge(grid: FukuiGrid, quantity: str, isovalue: float) -> bool:
+    """Whether the isosurfaces of *quantity* are cut open at the edge of the grid."""
+    values, iso = grid.fields[quantity], abs(float(isovalue))
+    return any(
+        float(np.abs(values.take(end, axis=axis)).max()) >= iso
+        for axis in range(3)
+        for end in (0, -1)
     )
 
 
@@ -799,6 +976,7 @@ def format_condensed_csv(
     paths: dict[str, str] | None = None,
     spacing: float | None = None,
     margin: float | None = None,
+    warnings: list[str] | None = None,
 ) -> str:
     """Format condensed atomic Fukui indices as CSV with `#` header comments."""
     buf = io.StringIO()
@@ -812,6 +990,8 @@ def format_condensed_csv(
         buf.write(f"# Grid spacing (bohr): {spacing:g}\n")
     if margin is not None:
         buf.write(f"# Grid margin (bohr): {margin:g}\n")
+    for message in warnings or ():
+        buf.write(f"# Warning: {message}\n")
     if integrals:
         for q in QUANTITY_ORDER:
             if q in integrals:

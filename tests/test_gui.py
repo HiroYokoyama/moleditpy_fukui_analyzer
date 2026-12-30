@@ -1201,3 +1201,53 @@ def test_unavailable_quantity_message_goes_away(context, qapp, h2o_triplet_files
     assert "not available" in window.status.text()
     combo.setCurrentIndex(combo.findData("f_plus"))
     assert "∫f⁺" in window.status.text()
+
+
+def _load_formaldehyde(context, changed=None):
+    context.menus["Analysis/Wavefunction/Fukui Function Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    for state in ("n", "plus", "minus"):
+        path = os.path.join(FOLDER, f"h2co_{state}.wfn")
+        if state == changed:
+            wfn = gui.read_wfn(path)
+            wfn.exponents = wfn.exponents * 1.1
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(gui, "read_wfn", lambda _path, wfn=wfn: wfn)
+                assert window.load_file(f"wfn_{state}", path)
+        else:
+            assert window.load_file(f"wfn_{state}", path)
+    return window
+
+
+def test_basis_set_warning_follows_the_files(context):
+    window = _load_formaldehyde(context, changed="plus")
+    assert "N+1 file has another basis set" in window.warning_label.text()
+    assert not window.warning_label.isHidden()
+    window.clear_file("wfn_plus")
+    assert window.warning_label.text() == ""
+    assert window.warning_label.isHidden()
+    window.close()
+
+
+def test_grid_cut_off_is_shown(context, tmp_path, monkeypatch):
+    window = _load_formaldehyde(context)
+    window._store_setting("quantity", "f_plus")
+    grid = gui.compute_grid(*window.wfns.values(), spacing=0.6, margin=4.0)
+    window._apply_grid(grid)
+    assert re.search(r"Outside the grid: 2\d % of f⁺$", window.status.text())
+    assert window.warning_label.text() == ""
+    window.isovalue_spin.setValue(0.001)
+    assert "edge of the grid" in window.warning_label.text()
+    window.isovalue_spin.setValue(0.005)
+    assert window.warning_label.text() == ""
+
+    grid.integrals["f_plus"] = 0.98
+    window._update_warnings()
+    assert "add up to 0.9800" in window.warning_label.text()
+    out = tmp_path / "fukui.csv"
+    monkeypatch.setattr(
+        gui.QFileDialog, "getSaveFileName", lambda *_a, **_k: (str(out), "")
+    )
+    window.export_csv()
+    assert "# Warning: The condensed f⁺ values add up" in out.read_text("utf-8")
+    window.close()
