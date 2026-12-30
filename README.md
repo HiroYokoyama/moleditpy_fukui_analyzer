@@ -60,4 +60,11 @@ LGPL-3.0-or-later. See [LICENSE](LICENSE), [COPYING](COPYING), and [LICENSING.md
 
 ## Verification
 
-See [tests/README.md](tests/README.md) for test data and independent numerical verification against Multiwfn.
+Compared with Multiwfn 3.8(dev), update of 8 December 2024, on wavefunctions from ORCA 6.1.1
+and PySCF: formaldehyde, bromomethane, pyridine, phenol, phenoxyl radical, iodobenzene
+(effective core potential), ferrocene and tetraphenylporphyrin.
+f⁺, f⁻, f⁰ and Δf on the same grid differ by at most 2 × 10⁻⁶ a.u. The condensed indices differ by
+up to 0.008 (iodine in iodobenzene) with the same atomic radii, because Multiwfn leaves out the
+size adjustment between atoms more than about 8 bohr apart; with that rule they agree to
+7 × 10⁻⁵ (ferrocene) and 9 × 10⁻⁶ (all others). The default radii differ too, which changes the
+indices by up to 0.04. See [tests/README.md](tests/README.md) for the table and the test data.

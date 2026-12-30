@@ -8,6 +8,7 @@ import os
 import numpy as np
 import pytest
 
+from fukui_analyzer import fukui
 from fukui_analyzer.fukui import (
     MAX_GRID_POINTS,
     CalculationCancelled,
@@ -15,8 +16,12 @@ from fukui_analyzer.fukui import (
     becke_weights,
     build_grid_axes,
     compute_grid,
+    consistency_warnings,
     format_condensed_csv,
     isosurface_meshes,
+    missing_electrons_note,
+    reaches_grid_edge,
+    sum_rule_warnings,
     validate_wavefunctions,
     write_cube,
 )
@@ -808,3 +813,131 @@ def test_small_negative_natural_occupations_are_accepted():
     wfn_n.occupations[-1] = -0.11
     with pytest.raises(ValueError, match="negative orbital occupation"):
         validate_wavefunctions(wfn_n, wfn_plus)
+
+
+def _formaldehyde():
+    """Formaldehyde, B3LYP/6-31+G(d) from PySCF: neutral, anion and cation."""
+    return [
+        read_wfn(os.path.join(FOLDER, f"h2co_{state}.wfn"))
+        for state in ("n", "plus", "minus")
+    ]
+
+
+def test_formaldehyde_agrees_with_multiwfn():
+    """Numbers from Multiwfn 3.8(dev), 8 December 2024.
+
+    Its Becke integration ran with the radii of this plugin and without a radial
+    cut-off (radcut = 0); the density differences come from its conceptual DFT module.
+    """
+    grid = compute_grid(*_formaldehyde(), spacing=0.4, margin=4.0)
+    reference = {
+        "f_plus": [0.41406, 0.27524, 0.15535, 0.15535],
+        "f_minus": [0.17883, 0.4675, 0.17683, 0.17683],
+    }
+    for key, values in reference.items():
+        assert grid.condensed[key] == pytest.approx(values, abs=2e-5)
+    points = {
+        (10, 15, 15): (-0.00539204, -0.000918081),
+        (12, 15, 9): (0.00304563, 0.00173285),
+        (8, 12, 20): (0.00530419, 0.017528),
+        (10, 18, 24): (0.00107612, 0.00205803),
+    }
+    for index, (plus, minus) in points.items():
+        assert grid.fields["f_plus"][index] == pytest.approx(plus, abs=1e-7)
+        assert grid.fields["f_minus"][index] == pytest.approx(minus, abs=1e-7)
+
+
+def test_part_outside_the_grid_and_open_isosurfaces():
+    """The diffuse anion of formaldehyde reaches beyond the default margin."""
+    grid = compute_grid(*_formaldehyde(), spacing=0.4, margin=4.0)
+    assert grid.integrals["f_plus"] == pytest.approx(1.0, abs=1e-4)
+    outside = grid.metadata["outside"]
+    assert outside["f_plus"] == pytest.approx(0.23, abs=0.02)
+    assert outside["f_minus"] < 0.01
+    assert not reaches_grid_edge(grid, "f_plus", 0.005)
+    assert reaches_grid_edge(grid, "f_plus", 0.001)
+
+
+def test_finer_angular_grid_where_the_sum_is_off():
+    wfns = _formaldehyde()
+    _, coarse = fukui._integrate_becke_condensed(*wfns, polar=6, azimuthal=12)
+    assert abs(coarse["f_plus"] - 1) > 4e-4
+    condensed, sums, _ = fukui._integrate_to_sum_rule(*wfns, first=(6, 12))
+    assert sums["f_plus"] == pytest.approx(1.0, abs=2e-5)
+    assert condensed["f_plus"] == pytest.approx(
+        [0.41407, 0.27524, 0.15534, 0.15534], abs=2e-5
+    )
+
+
+def test_sum_rule_warnings():
+    assert sum_rule_warnings({"f_plus": 0.9999, "f_minus": 1.0, "dual": -1e-4}) == []
+    (message,) = sum_rule_warnings({"f_plus": 0.99, "f_minus": 1.0})
+    assert "f⁺" in message and "0.9900" in message
+    assert f"# Warning: {message}" in format_condensed_csv(
+        ["H"], {"f_plus": [0.99]}, warnings=[message]
+    )
+
+
+def test_consistent_files_give_no_warning():
+    wfn_n, wfn_plus, wfn_minus = _formaldehyde()
+    assert consistency_warnings(wfn_n, wfn_plus, wfn_minus) == []
+    # Print precision and the order of the primitives do not matter.
+    rng = np.random.default_rng(0)
+    order = rng.permutation(len(wfn_plus.exponents))
+    for name in ("exponents", "centers", "powers"):
+        setattr(wfn_plus, name, getattr(wfn_plus, name)[order])
+    wfn_plus.coefficients = wfn_plus.coefficients[:, order]
+    wfn_plus.exponents = wfn_plus.exponents * (1 + 1e-7)
+    assert consistency_warnings(wfn_n, wfn_plus, wfn_minus) == []
+
+
+def test_other_basis_set_is_reported():
+    wfn_n, wfn_plus, wfn_minus = _formaldehyde()
+    diffuse = wfn_minus.exponents > 0.1
+    for name in ("exponents", "centers", "powers"):
+        setattr(wfn_minus, name, getattr(wfn_minus, name)[diffuse])
+    wfn_minus.coefficients = wfn_minus.coefficients[:, diffuse]
+    (message,) = consistency_warnings(wfn_n, wfn_plus, wfn_minus)
+    assert "N\N{MINUS SIGN}1" in message and "basis set" in message
+
+
+def test_other_orca_method_is_reported():
+    wfn_n, wfn_plus, _ = _formaldehyde()
+    title = "Name  x    Run Type  SinglePoint    Method  {}    Basis Set  Gauss"
+    wfn_n.title, wfn_plus.title = title.format("DFGTO"), title.format("HFGTO")
+    (message,) = consistency_warnings(wfn_n, wfn_plus)
+    assert "HFGTO" in message and "DFGTO" in message
+    wfn_plus.title = title.format("DFGTO")
+    assert consistency_warnings(wfn_n, wfn_plus) == []
+
+
+def test_impossible_spin_change_is_reported():
+    """A quartet cation of a singlet molecule: two beta electrons fewer, one alpha more."""
+    wfn_n, wfn_plus, _ = _formaldehyde()
+    quartet = _clone_with_occ(wfn_plus, wfn_plus.occupations)
+    quartet.occupations[-2:] = 0.0
+    validate_wavefunctions(wfn_n, wfn_minus=quartet)
+    (message,) = consistency_warnings(wfn_n, None, quartet)
+    assert "multiplicity 1 for N but 4" in message
+
+
+def test_missing_orbitals_are_reported():
+    """Occupations as in a file without the weakly occupied natural orbitals."""
+    wfn_n, wfn_plus, wfn_minus = _formaldehyde()
+    assert missing_electrons_note(wfn_n, "N") == ""
+    for wfn in (wfn_n, wfn_plus, wfn_minus):
+        wfn.occupations = wfn.occupations.copy()
+        wfn.occupations[7] -= 0.37
+    messages = consistency_warnings(wfn_n, wfn_plus, wfn_minus)
+    assert len(messages) == 3
+    assert "15.63 electrons, not a whole number" in messages[0]
+
+    # Only one incomplete file: the count is refused, and the reason is given.
+    with pytest.raises(ValueError, match=r"\+0\.63 electrons.*orbitals may be missing"):
+        validate_wavefunctions(_formaldehyde()[0], wfn_plus)
+
+    # A .wfx file states the number of electrons, so a whole orbital is noticed too.
+    wfn_n.occupations[7] = 0.0
+    wfn_n.alpha_electrons = wfn_n.beta_electrons = 8
+    note = missing_electrons_note(wfn_n, "N")
+    assert "15.00 electrons" in note and "states 16" in note
