@@ -18,7 +18,14 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, Wavefunction
+from .results import Results
+from .wavefunction import (
+    _ELEMENTS,
+    BOHR_TO_ANGSTROM,
+    Wavefunction,
+    WfnError,
+    evaluate_blocks,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -786,49 +793,19 @@ def _evaluate_density_grid(
     check_cancel=None,
     max_workers: int | None = None,
 ) -> np.ndarray:
-    """Evaluate *wfn.density* on the 3D Cartesian grid using a thread pool over z-slices."""
-    nx, ny, nz = len(xs), len(ys), len(zs)
-    xx, yy = np.meshgrid(xs, ys, indexing="ij")
-    xy_flat = np.column_stack([xx.ravel(), yy.ravel()])
-    n_xy = len(xy_flat)
+    """Evaluate *wfn.density* on the 3D Cartesian grid using a thread pool over blocks."""
+    shape = (len(xs), len(ys), len(zs))
+    result = np.empty(shape, dtype=float)
 
-    def eval_slice(iz: int) -> tuple[int, np.ndarray]:
-        if check_cancel is not None:
-            check_cancel()
-        pts = np.empty((n_xy, 3), dtype=float)
-        pts[:, :2] = xy_flat
-        pts[:, 2] = zs[iz]
-        rho_slice = wfn.density(pts).reshape(nx, ny)
-        return iz, rho_slice
+    def eval_block(block):
+        axes = [axis[part] for axis, part in zip((xs, ys, zs), block)]
+        result[block] = wfn.block_density(*axes).reshape([len(axis) for axis in axes])
 
-    result = np.empty((nx, ny, nz), dtype=float)
-    workers = max_workers or max(1, min(os.cpu_count() or 1, 8, nz))
-    completed = 0
+    def report(fraction):
+        if progress is not None:
+            progress(stage, fraction)
 
-    if workers == 1:
-        for iz in range(nz):
-            _, rho_slice = eval_slice(iz)
-            result[:, :, iz] = rho_slice
-            completed += 1
-            if progress is not None:
-                progress(stage, completed / nz)
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(eval_slice, iz) for iz in range(nz)]
-            try:
-                for fut in futures:
-                    if check_cancel is not None:
-                        check_cancel()
-                    iz, rho_slice = fut.result()
-                    result[:, :, iz] = rho_slice
-                    completed += 1
-                    if progress is not None:
-                        progress(stage, completed / nz)
-            except BaseException:
-                for pending in futures:
-                    pending.cancel()
-                raise
-
+    evaluate_blocks(shape, eval_block, report, check_cancel, max_workers)
     return result
 
 
@@ -1134,3 +1111,71 @@ def write_cube(
                 for start in range(0, nz, 6):
                     chunk = row[start : start + 6]
                     handle.write("".join(f"{float(v):14.5E}" for v in chunk) + "\n")
+
+
+def to_results(
+    wfns: dict[str, Wavefunction], grid: FukuiGrid, version: str, data: dict
+) -> Results:
+    """The Results that hold *grid* and what JSON knows of the window, *data*."""
+    data = {
+        **data,
+        "integrals": {key: float(val) for key, val in grid.integrals.items()},
+        "metadata": grid.metadata,
+    }
+    results = Results(wfns, data=data, version=version)
+    results.set_box(grid.origin, grid.spacing)
+    for key, values in grid.fields.items():
+        results.arrays[key] = values
+    for key, values in grid.condensed.items():
+        results.arrays[f"condensed_{key}"] = values
+    return results
+
+
+def _numbers(values: object) -> dict[str, float]:
+    """The finite numbers of a dictionary read from a file."""
+    if not isinstance(values, dict):
+        return {}
+    return {
+        str(key): float(val)
+        for key, val in values.items()
+        if isinstance(val, (int, float)) and math.isfinite(val)
+    }
+
+
+def from_results(results: Results) -> FukuiGrid:
+    """The FukuiGrid of a result file; WfnError if it is damaged."""
+    wfn_n = results.wfns.get("wfn_n")
+    keys = [key for key in QUANTITY_ORDER if key in results.arrays]
+    integrals = _numbers(results.data.get("integrals"))
+    if wfn_n is None or not keys or any(key not in integrals for key in keys):
+        raise WfnError("The result file is incomplete.")
+    others = [results.wfns.get(slot) for slot in ("wfn_plus", "wfn_minus")]
+    try:
+        validate_wavefunctions(wfn_n, *others)
+    except ValueError as exc:
+        raise WfnError(str(exc)) from exc
+    origin, spacing = results.box()
+    shape = results.array(keys[0], None, None, None).shape
+    metadata = results.data.get("metadata")
+    electrons = [None if wfn is None else wfn.all_electrons for wfn in others]
+    return FukuiGrid(
+        symbols=list(wfn_n.symbols),
+        coords=wfn_n.coords.copy(),
+        origin=origin,
+        spacing=np.array(np.broadcast_to(spacing, 3)),
+        shape=shape,
+        fields={key: results.array(key, *shape) for key in keys},
+        integrals=integrals,
+        condensed={
+            key: results.array(f"condensed_{key}", len(wfn_n.symbols)) for key in keys
+        },
+        electrons_n=wfn_n.all_electrons,
+        electrons_plus=electrons[0],
+        electrons_minus=electrons[1],
+        metadata={
+            key: _numbers(metadata.get(key))
+            for key in ("cartesian_integrals", "outside")
+        }
+        if isinstance(metadata, dict)
+        else {},
+    )

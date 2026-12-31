@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 pytest.importorskip("PySide6")
@@ -850,8 +852,7 @@ def test_build_molecule_element_labeled_ghost_atom_and_ecp():
     # Real O-I bond (3.8 bohr = 2.01 A) is preserved while ghost C (2.2 bohr) gets no bonds.
     assert mol.GetAtomWithIdx(1).GetDegree() == 0
     assert {
-        tuple(sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx())))
-        for b in mol.GetBonds()
+        tuple(sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx()))) for b in mol.GetBonds()
     } == {(0, 2)}
 
 
@@ -1580,3 +1581,107 @@ def test_copied_project_uses_the_files_beside_it(context, qapp, tmp_path):
     context.load({"wfn_n": original, "settings": {}})
     qapp.processEvents()
     assert context.windows[plugin.WINDOW_ID].paths["wfn_n"] == str(copy)
+
+
+# -- result files and cube files ---------------------------------------------
+
+
+def _through_dialogs(monkeypatch, save=None, load=None):
+    """Answer the file dialogs of the Results button."""
+    from fukui_analyzer import results_button
+
+    dialog = results_button.QFileDialog
+    several = isinstance(load, list)
+    monkeypatch.setattr(dialog, "getSaveFileName", lambda *_a: (save or "", ""))
+    monkeypatch.setattr(
+        dialog, "getOpenFileName", lambda *_a: ("" if several else load, "")
+    )
+    monkeypatch.setattr(dialog, "getOpenFileNames", lambda *_a: (load, ""))
+
+
+def _saved(window, monkeypatch, path):
+    """Save the results of *window* with its button."""
+    button = window.results_button
+    button.update_actions()
+    assert button.save_action.isEnabled() and button.load_action.isEnabled()
+    # The ending is added; the system has asked before a name that exists comes back.
+    name = str(path) if path.exists() else str(path)[: -len(".npz")]
+    _through_dialogs(monkeypatch, save=name)
+    button.save_action.trigger()
+    assert path.is_file()
+    return str(path)
+
+
+def test_results_come_back_without_the_wavefunction_files(
+    context, qapp, tmp_path, monkeypatch
+):
+    window = _load_formaldehyde(context)
+    window.results_button.update_actions()
+    assert not window.results_button.save_action.isEnabled()
+    window.spacing_spin.setValue(0.6)
+    window.margin_spin.setValue(3.0)
+    window.isovalue_spin.setValue(0.004)
+    _calculate(window, qapp)
+    grid, text = window.grid, window.status.text()
+
+    def cells():
+        table = window.table
+        return [
+            [table.item(r, c).text() for c in range(table.columnCount())]
+            for r in range(table.rowCount())
+        ]
+
+    rows = cells()
+    path = _saved(window, monkeypatch, tmp_path / "saved.npz")
+    window.close()
+
+    context.current_molecule = None
+    context.menus[MENU]()
+    window = context.windows[plugin.WINDOW_ID]
+    modified = context.modified
+    _through_dialogs(monkeypatch, load=path)
+    window.results_button.load_action.trigger()
+    for key, values in grid.fields.items():
+        assert np.allclose(window.grid.fields[key], values, rtol=1e-6)
+    assert cells() == rows and window.status.text() == text
+    assert window.isovalue_spin.value() == 0.004
+    assert window.export_cube_button.isEnabled() and window.export_button.isEnabled()
+    assert context.modified == modified and context.plotter.actors
+    assert set(window.paths.values()) == {path}
+    state = json.loads(json.dumps(context.save()))
+
+    # Saving over the open file is no change by somebody else.
+    _saved(window, monkeypatch, tmp_path / "saved.npz")
+    window.spacing_spin.setValue(0.7)
+    _calculate(window, qapp)
+    assert window.grid.spacing[0] == 0.7
+    window.close()
+
+    context.load(state)
+    qapp.processEvents()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.grid.spacing[0] == 0.6 and cells() == rows
+    assert window.export_cube_button.isEnabled()
+
+    # One of the wavefunctions can be replaced.
+    assert window.load_file("wfn_minus", os.path.join(FOLDER, "h2co_minus.wfn"))
+    assert window.grid is None and window.calculate_button.isEnabled()
+    window.close()
+
+
+def test_foreign_result_files_are_refused(context, tmp_path, monkeypatch):
+    from fukui_analyzer.results import Results, save_results
+
+    window = _load_formaldehyde(context)
+    wfn, shown = window.wfns["wfn_n"], []
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: shown.append(a[2]))
+    for name, plugin_name, match in (
+        ("a.npz", "Another Analyzer", "results of the Another"),
+        ("b.npz", gui._RESULTS, "incomplete"),
+    ):
+        path = str(tmp_path / name)
+        save_results(path, plugin_name, Results({"wfn_n": wfn}))
+        assert not window.load_saved(path)
+        assert match in shown.pop()
+    assert window.wfns["wfn_n"] is wfn
+    window.close()
