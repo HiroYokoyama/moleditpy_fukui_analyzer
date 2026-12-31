@@ -12,9 +12,9 @@ A [MoleditPy](https://github.com/HiroYokoyama/python_molecular_editor) plugin fo
 Fukui function (f⁺, f⁻, f⁰) and dual descriptor (Δf) analysis from quantum-chemical
 wavefunction files (`.wfn` or `.wfx`).
 
-![Dual descriptor isosurface of water: positive (blue) and negative (red) lobes](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_fukui_analyzer/main/img/fukui_3d.png)
+![Dual descriptor isosurface of formaldehyde: positive (blue) and negative (red) lobes](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_fukui_analyzer/main/img/fukui_3d.png)
 
-*Water (H₂O): dual descriptor Δf(r) positive (blue) and negative (red) isosurface lobes rendered in 3D.*
+*Formaldehyde (H₂CO): dual descriptor Δf(r) positive (blue) and negative (red) isosurface lobes rendered in 3D.*
 
 ## Features
 
