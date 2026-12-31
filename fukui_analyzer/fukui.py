@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, Wavefunction
+from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, Wavefunction, evaluate_blocks
 
 _LOG = logging.getLogger(__name__)
 
@@ -786,49 +786,19 @@ def _evaluate_density_grid(
     check_cancel=None,
     max_workers: int | None = None,
 ) -> np.ndarray:
-    """Evaluate *wfn.density* on the 3D Cartesian grid using a thread pool over z-slices."""
-    nx, ny, nz = len(xs), len(ys), len(zs)
-    xx, yy = np.meshgrid(xs, ys, indexing="ij")
-    xy_flat = np.column_stack([xx.ravel(), yy.ravel()])
-    n_xy = len(xy_flat)
+    """Evaluate *wfn.density* on the 3D Cartesian grid using a thread pool over blocks."""
+    shape = (len(xs), len(ys), len(zs))
+    result = np.empty(shape, dtype=float)
 
-    def eval_slice(iz: int) -> tuple[int, np.ndarray]:
-        if check_cancel is not None:
-            check_cancel()
-        pts = np.empty((n_xy, 3), dtype=float)
-        pts[:, :2] = xy_flat
-        pts[:, 2] = zs[iz]
-        rho_slice = wfn.density(pts).reshape(nx, ny)
-        return iz, rho_slice
+    def eval_block(block):
+        axes = [axis[part] for axis, part in zip((xs, ys, zs), block)]
+        result[block] = wfn.block_density(*axes).reshape([len(axis) for axis in axes])
 
-    result = np.empty((nx, ny, nz), dtype=float)
-    workers = max_workers or max(1, min(os.cpu_count() or 1, 8, nz))
-    completed = 0
+    def report(fraction):
+        if progress is not None:
+            progress(stage, fraction)
 
-    if workers == 1:
-        for iz in range(nz):
-            _, rho_slice = eval_slice(iz)
-            result[:, :, iz] = rho_slice
-            completed += 1
-            if progress is not None:
-                progress(stage, completed / nz)
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(eval_slice, iz) for iz in range(nz)]
-            try:
-                for fut in futures:
-                    if check_cancel is not None:
-                        check_cancel()
-                    iz, rho_slice = fut.result()
-                    result[:, :, iz] = rho_slice
-                    completed += 1
-                    if progress is not None:
-                        progress(stage, completed / nz)
-            except BaseException:
-                for pending in futures:
-                    pending.cancel()
-                raise
-
+    evaluate_blocks(shape, eval_block, report, check_cancel, max_workers)
     return result
 
 
