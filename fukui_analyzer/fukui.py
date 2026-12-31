@@ -18,7 +18,14 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, Wavefunction, evaluate_blocks
+from .results import Results
+from .wavefunction import (
+    _ELEMENTS,
+    BOHR_TO_ANGSTROM,
+    Wavefunction,
+    WfnError,
+    evaluate_blocks,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -1104,3 +1111,71 @@ def write_cube(
                 for start in range(0, nz, 6):
                     chunk = row[start : start + 6]
                     handle.write("".join(f"{float(v):14.5E}" for v in chunk) + "\n")
+
+
+def to_results(
+    wfns: dict[str, Wavefunction], grid: FukuiGrid, version: str, data: dict
+) -> Results:
+    """The Results that hold *grid* and what JSON knows of the window, *data*."""
+    data = {
+        **data,
+        "integrals": {key: float(val) for key, val in grid.integrals.items()},
+        "metadata": grid.metadata,
+    }
+    results = Results(wfns, data=data, version=version)
+    results.set_box(grid.origin, grid.spacing)
+    for key, values in grid.fields.items():
+        results.arrays[key] = values
+    for key, values in grid.condensed.items():
+        results.arrays[f"condensed_{key}"] = values
+    return results
+
+
+def _numbers(values: object) -> dict[str, float]:
+    """The finite numbers of a dictionary read from a file."""
+    if not isinstance(values, dict):
+        return {}
+    return {
+        str(key): float(val)
+        for key, val in values.items()
+        if isinstance(val, (int, float)) and math.isfinite(val)
+    }
+
+
+def from_results(results: Results) -> FukuiGrid:
+    """The FukuiGrid of a result file; WfnError if it is damaged."""
+    wfn_n = results.wfns.get("wfn_n")
+    keys = [key for key in QUANTITY_ORDER if key in results.arrays]
+    integrals = _numbers(results.data.get("integrals"))
+    if wfn_n is None or not keys or any(key not in integrals for key in keys):
+        raise WfnError("The result file is incomplete.")
+    others = [results.wfns.get(slot) for slot in ("wfn_plus", "wfn_minus")]
+    try:
+        validate_wavefunctions(wfn_n, *others)
+    except ValueError as exc:
+        raise WfnError(str(exc)) from exc
+    origin, spacing = results.box()
+    shape = results.array(keys[0], None, None, None).shape
+    metadata = results.data.get("metadata")
+    electrons = [None if wfn is None else wfn.all_electrons for wfn in others]
+    return FukuiGrid(
+        symbols=list(wfn_n.symbols),
+        coords=wfn_n.coords.copy(),
+        origin=origin,
+        spacing=np.array(np.broadcast_to(spacing, 3)),
+        shape=shape,
+        fields={key: results.array(key, *shape) for key in keys},
+        integrals=integrals,
+        condensed={
+            key: results.array(f"condensed_{key}", len(wfn_n.symbols)) for key in keys
+        },
+        electrons_n=wfn_n.all_electrons,
+        electrons_plus=electrons[0],
+        electrons_minus=electrons[1],
+        metadata={
+            key: _numbers(metadata.get(key))
+            for key in ("cartesian_integrals", "outside")
+        }
+        if isinstance(metadata, dict)
+        else {},
+    )

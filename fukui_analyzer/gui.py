@@ -43,17 +43,26 @@ from .fukui import (
     compute_grid,
     consistency_warnings,
     format_condensed_csv,
+    from_results,
     isosurface_meshes,
     no_surface_note,
     reaches_grid_edge,
     sum_rule_warnings,
+    to_results,
     validate_wavefunction,
     validate_wavefunctions,
     write_cube,
 )
+from .results import (
+    is_result_file,
+    load_results,
+    save_results,
+)
+from .results_button import ResultsButton
 from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 
 _LOG = logging.getLogger(__name__)
+_RESULTS = "Fukui Function Analyzer"
 _ACTORS = ("fukui_pos", "fukui_neg")
 _POLL_MS = 250
 #: How long the window waits for a cancelled calculation (ms) before it leaves it
@@ -319,10 +328,12 @@ class FukuiDialog(QDialog):
         self._overlay_actors = {}
         self._moved = False
         self._known_file = None  # the host's file when the user last chose files here
+        self.results_for = None  # the file that the host had open with these results
         self._other_file = None  # another wavefunction file opened in the host since
         self._unread_state = None  # project entry whose files could not be read
         self._restoring = False
         self._last_dir = ""
+        self._result_version = PLUGIN_VERSION  # that calculated the grid
         self._result_params = None  # (spacing, margin) the shown results used
         self._result_digests = {}  # slot -> digest of the file the results used
         self._host_other = False  # host shows another molecule; export blocked
@@ -481,6 +492,10 @@ class FukuiDialog(QDialog):
         layout.addWidget(self.warning_label)
 
         bottom = QHBoxLayout()
+        self.results_button = ResultsButton(
+            self, PLUGIN_NAME, "fukui", self.load_saved, self._say
+        )
+        bottom.addWidget(self.results_button)
         bottom.addStretch(1)
         self.export_cube_button = QPushButton("Export Cube...")
         self.export_cube_button.setEnabled(False)
@@ -736,7 +751,94 @@ class FukuiDialog(QDialog):
 
     def has_file(self, path):
         """Return whether *path* is one of the three files of this window."""
-        return any(p and same_path(p, path) for p in self.paths.values())
+        known = (*self.paths.values(), self.results_for)
+        return any(p and same_path(p, path) for p in known)
+
+    @property
+    def path(self):
+        """The neutral file, whose folder and name the file dialogs start with."""
+        return self.paths["wfn_n"]
+
+    def _say(self, text):
+        self.status.setText(text)
+
+    def is_busy(self):
+        return self._worker is not None
+
+    def results_writer(self):
+        """A function that saves the present results to a path, or None."""
+        grid = self.grid
+        wfns = {slot: wfn for slot, wfn in self.wfns.items() if wfn is not None}
+        if grid is None or "wfn_n" not in wfns or self._files_differ():
+            return None
+        spacing, margin = self._result_params
+        options = {**self.settings, "spacing": spacing, "margin": margin}
+        results = to_results(
+            wfns, grid, self._result_version, {"settings": options, "margin": margin}
+        )
+
+        def write(path):
+            save_results(path, _RESULTS, results)
+            for slot, old in self.paths.items():
+                if self.grid is grid and old and same_path(old, path):
+                    digest = file_digest(path)
+                    self._digests[slot] = self._result_digests[slot] = digest
+
+        return write
+
+    def load_saved(self, path, *, show_molecule=True, use_settings=True):
+        """Show a result file with its wavefunctions; returns whether that worked.
+
+        Without *show_molecule* the host keeps the molecule that it has.
+        """
+        if self._worker is not None:
+            return False
+        digest = file_digest(path)
+        try:
+            saved = load_results(path, _RESULTS)
+            grid = from_results(saved)
+        except (OSError, WfnError, MemoryError) as exc:
+            QMessageBox.critical(self, PLUGIN_NAME, str(exc))
+            return False
+        wfn = saved.wfns["wfn_n"]
+        new_document = False
+        if show_molecule:
+            new_document = self._prepare_host_for_new_molecule(wfn)
+            if new_document is None:
+                return False
+        self._invalidate_results()
+        for slot in self.paths:
+            self._set_slot(slot, saved.wfns.get(slot), path, digest)
+        self._last_dir = os.path.dirname(path)
+        self._unread_state = None
+        if use_settings and saved.options():
+            self._take_settings(saved.options())
+        self.results_for = self.context.get_current_file()
+        self._check_consistency()
+        self._load_molecule_into_host(wfn, replace=show_molecule)
+        if new_document and self._molecule is not None:
+            self._start_history()
+        self._accept_host_file()
+        margin = saved.data.get("margin")
+        if not isinstance(margin, (int, float)):
+            margin = self.settings["margin"]
+        self._apply_grid(grid, (float(grid.spacing[0]), float(margin)), saved.version)
+        return True
+
+    def _set_slot(self, slot, wfn, path, digest):
+        """Note *wfn* as the content of *slot*, or that there is none."""
+        self.wfns[slot] = wfn
+        self.paths[slot] = path if wfn is not None else ""
+        self._digests[slot] = digest if wfn is not None else None
+        optional = slot in self.clear_buttons
+        if wfn is None:
+            text = "Not loaded" + (" (optional)" if optional else "")
+        else:
+            name = shortened(os.path.basename(path))
+            text = f"{name} ({wfn.all_electrons:.1f} e⁻)"
+        self.file_labels[slot].setText(text)
+        if optional:
+            self.clear_buttons[slot].setEnabled(wfn is not None)
 
     def offer_file(self, path):
         """Offer to load *path*, which MoleditPy shows, as the N file."""
@@ -824,7 +926,12 @@ class FukuiDialog(QDialog):
             return False
         digest = file_digest(path)
         try:
-            wfn = read_wfn(path)
+            if is_result_file(path):
+                wfn = load_results(path, _RESULTS).wfns.get(slot)
+                if wfn is None:
+                    raise WfnError("The result file holds no such wavefunction.")
+            else:
+                wfn = read_wfn(path)
             validate_wavefunction(wfn)
         except (OSError, WfnError, ValueError) as exc:
             QMessageBox.critical(self, PLUGIN_NAME, str(exc))
@@ -878,15 +985,9 @@ class FukuiDialog(QDialog):
                     QMessageBox.critical(self, PLUGIN_NAME, str(exc))
                     return False
 
-        self.wfns[slot] = wfn
-        self.paths[slot] = path
-        self._digests[slot] = digest
+        self._set_slot(slot, wfn, path, digest)
         self._last_dir = os.path.dirname(path)
-        self.file_labels[slot].setText(
-            f"{shortened(os.path.basename(path))} ({wfn.all_electrons:.1f} e⁻)"
-        )
-        if slot in self.clear_buttons:
-            self.clear_buttons[slot].setEnabled(True)
+        self.results_for = None
 
         self._unread_state = None
         if unchanged:
@@ -1006,6 +1107,11 @@ class FukuiDialog(QDialog):
             if file_digest(self.paths[slot]) not in (None, self._digests.get(slot))
         }
         for slot, path in changed.items():
+            if (
+                is_result_file(path)
+                and len(set(filter(None, self.paths.values()))) == 1
+            ):
+                return self.load_saved(path, show_molecule=not self._host_other)
             if not self.load_file(slot, path, show_molecule=not self._host_other):
                 return False
         lost = [slot for slot in loaded if self.wfns[slot] is None]
@@ -1077,8 +1183,9 @@ class FukuiDialog(QDialog):
             self._progress.setLabelText(stage)
             self._progress.setValue(percent)
 
-    def _apply_grid(self, grid: FukuiGrid, params=None):
+    def _apply_grid(self, grid: FukuiGrid, params=None, version=PLUGIN_VERSION):
         self.grid = grid
+        self._result_version = version
         self._compare_with_host()
         self._result_digests = {
             slot: self._digests[slot]
@@ -1107,7 +1214,6 @@ class FukuiDialog(QDialog):
         self._restore_current_status()
         self.draw()
         self._update_buttons()
-        self.context.mark_project_modified()
 
     def _on_succeeded(self, grid: FukuiGrid, worker=None):
         if worker is not None and (
@@ -1128,6 +1234,7 @@ class FukuiDialog(QDialog):
                 self._update_buttons()
                 return
         self._apply_grid(grid, params)
+        self.context.mark_project_modified()
 
     def _on_failed(self, message, worker=None):
         if worker is not None and (
@@ -1545,6 +1652,33 @@ class FukuiDialog(QDialog):
         finally:
             self._restoring = False
 
+    def _take_settings(self, values):
+        """Use the settings of a project or result file, but not as new defaults."""
+        self.settings = settings.sanitize(values)
+        controls = (
+            self.spacing_spin,
+            self.margin_spin,
+            self.isovalue_spin,
+            self.opacity_spin,
+            self.smooth_check,
+            self.quantity_combo,
+        )
+        for widget in controls:
+            widget.blockSignals(True)
+        try:
+            self.spacing_spin.setValue(self.settings["spacing"])
+            self.margin_spin.setValue(self.settings["margin"])
+            self.isovalue_spin.setValue(self.settings["isovalue"])
+            self.opacity_spin.setValue(self.settings["opacity"])
+            self.smooth_check.setChecked(self.settings["smooth"])
+            idx = self.quantity_combo.findData(self.settings["quantity"])
+            if idx >= 0:
+                self.quantity_combo.setCurrentIndex(idx)
+        finally:
+            for widget in controls:
+                widget.blockSignals(False)
+        self._refresh_color_buttons()
+
     def _restore(self, paths, state):
         self._stop_worker()
         self.timer.stop()
@@ -1564,32 +1698,19 @@ class FukuiDialog(QDialog):
         self._invalidate_results()
 
         if isinstance(state.get("settings"), dict):
-            self.settings = settings.sanitize(state["settings"])
-            controls = (
-                self.spacing_spin,
-                self.margin_spin,
-                self.isovalue_spin,
-                self.opacity_spin,
-                self.smooth_check,
-                self.quantity_combo,
-            )
-            for widget in controls:
-                widget.blockSignals(True)
-            try:
-                self.spacing_spin.setValue(self.settings["spacing"])
-                self.margin_spin.setValue(self.settings["margin"])
-                self.isovalue_spin.setValue(self.settings["isovalue"])
-                self.opacity_spin.setValue(self.settings["opacity"])
-                self.smooth_check.setChecked(self.settings["smooth"])
-                idx = self.quantity_combo.findData(self.settings["quantity"])
-                if idx >= 0:
-                    self.quantity_combo.setCurrentIndex(idx)
-            finally:
-                for widget in controls:
-                    widget.blockSignals(False)
-            self._refresh_color_buttons()
+            self._take_settings(state["settings"])
 
         load_failed = False
+        names = {path for path in paths.values() if path}
+        if (
+            len(names) == 1
+            and is_result_file(min(names))
+            and os.path.isfile(min(names))
+        ):
+            load_failed = not self.load_saved(
+                min(names), show_molecule=False, use_settings=False
+            )
+            paths = {}
         for slot in ("wfn_n", "wfn_plus", "wfn_minus"):
             p = paths.get(slot)
             if p and os.path.isfile(p):
@@ -1601,8 +1722,10 @@ class FukuiDialog(QDialog):
                     f"{shortened(ntpath.basename(p))} (not found)"
                 )
 
-        if isinstance(state.get("condensed"), dict) and isinstance(
-            state.get("symbols"), list
+        if (
+            self.grid is None
+            and isinstance(state.get("condensed"), dict)
+            and isinstance(state.get("symbols"), list)
         ):
             symbols = [str(s) for s in state["symbols"]]
             n_atoms = len(symbols)
