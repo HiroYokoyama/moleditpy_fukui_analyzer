@@ -59,6 +59,7 @@ from .results import (
     save_results,
 )
 from .results_button import ResultsButton
+from .soft_shading import SoftShadingCheck
 from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 
 _LOG = logging.getLogger(__name__)
@@ -446,27 +447,30 @@ class FukuiDialog(QDialog):
         self.opacity_spin.valueChanged.connect(self._on_display_changed)
         display_grid.addWidget(self.opacity_spin, 0, 5)
 
+        self.soft_check = SoftShadingCheck(self.context, _ACTORS)
+        display_grid.addLayout(self.soft_check.row, 1, 0, 1, 6)
+
         self.pos_color_button = QPushButton("Positive Color")
         self.pos_color_button.clicked.connect(
             lambda: self._pick_color("color_positive")
         )
-        display_grid.addWidget(self.pos_color_button, 1, 0, 1, 2)
+        display_grid.addWidget(self.pos_color_button, 2, 0, 1, 2)
 
         self.neg_color_button = QPushButton("Negative Color")
         self.neg_color_button.clicked.connect(
             lambda: self._pick_color("color_negative")
         )
-        display_grid.addWidget(self.neg_color_button, 1, 2, 1, 2)
+        display_grid.addWidget(self.neg_color_button, 2, 2, 1, 2)
 
         self.smooth_check = QCheckBox("Smooth")
         self.smooth_check.setChecked(self.settings["smooth"])
         self.smooth_check.toggled.connect(self._on_display_changed)
-        display_grid.addWidget(self.smooth_check, 1, 4)
+        display_grid.addWidget(self.smooth_check, 2, 4)
 
         self.redraw_button = QPushButton("Redraw")
         self.redraw_button.setEnabled(False)
         self.redraw_button.clicked.connect(self.draw)
-        display_grid.addWidget(self.redraw_button, 1, 5)
+        display_grid.addWidget(self.redraw_button, 2, 5)
 
         self._refresh_color_buttons()
         layout.addWidget(display_box)
@@ -1549,6 +1553,7 @@ class FukuiDialog(QDialog):
             )
             if "fukui_neg" in plotter.actors:
                 self._overlay_actors["fukui_neg"] = plotter.actors["fukui_neg"]
+        self.soft_check.apply()
         plotter.render()
 
     def follow_host(self):
@@ -1850,6 +1855,7 @@ class FukuiDialog(QDialog):
         self.timer.stop()
         self.save_settings()
         self._stop_worker()
+        self.soft_check.reset()
         try:
             self.clear_overlay()
         except (RuntimeError, AttributeError) as exc:
